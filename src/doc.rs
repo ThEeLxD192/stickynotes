@@ -24,7 +24,15 @@ pub enum Block {
         /// As written in the markdown: relative to the notes folder.
         path: String,
         alt: String,
+        /// Obsidian's size suffix in the alt text (`![alt|300](p)`):
+        /// `300` or `300x200`. Kept as written so unedited notes round-trip.
+        size: Option<String>,
     },
+}
+
+/// The width an image block asks for, from its size suffix.
+pub fn size_width(size: &Option<String>) -> Option<u32> {
+    size.as_deref()?.split('x').next()?.parse().ok()
 }
 
 impl Block {
@@ -41,14 +49,40 @@ pub struct Doc {
     next_uid: u64,
 }
 
+struct ImageLine {
+    alt: String,
+    path: String,
+    size: Option<String>,
+}
+
+/// `300` or `300x200`.
+fn is_size(s: &str) -> bool {
+    let mut parts = s.split('x');
+    let ok = |p: Option<&str>| p.is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+    ok(parts.next()) && parts.next().is_none_or(|h| ok(Some(h))) && parts.next().is_none()
+}
+
+/// Splits Obsidian's `|300` size off an alt text.
+fn split_size(alt: &str) -> (String, Option<String>) {
+    match alt.rsplit_once('|') {
+        Some((text, size)) if is_size(size.trim()) => (text.to_owned(), Some(size.trim().to_owned())),
+        _ => (alt.to_owned(), None),
+    }
+}
+
 /// `![alt](path)` or `![[path]]` alone on a line (surrounding spaces allowed).
-fn parse_image_line(line: &str) -> Option<(String, String)> {
+fn parse_image_line(line: &str) -> Option<ImageLine> {
     let line = line.trim();
     if let Some(inner) = line.strip_prefix("![[").and_then(|l| l.strip_suffix("]]")) {
         // Obsidian embed, optionally `![[file.png|300]]`.
-        let path = inner.split('|').next().unwrap_or("").trim();
-        return (!path.is_empty() && !path.contains(['[', ']']))
-            .then(|| (String::new(), path.to_owned()));
+        let mut parts = inner.splitn(2, '|');
+        let path = parts.next().unwrap_or("").trim();
+        let size = parts.next().map(str::trim).filter(|s| is_size(s)).map(str::to_owned);
+        return (!path.is_empty() && !path.contains(['[', ']'])).then(|| ImageLine {
+            alt: String::new(),
+            path: path.to_owned(),
+            size,
+        });
     }
     let rest = line.strip_prefix("![")?;
     let close = rest.find("](")?;
@@ -60,12 +94,20 @@ fn parse_image_line(line: &str) -> Option<(String, String)> {
     // `![](path "title")`: keep only the path.
     let path = path.split(" \"").next().unwrap_or(path).trim();
     let path = path.strip_prefix('<').and_then(|p| p.strip_suffix('>')).unwrap_or(path);
-    Some((alt.to_owned(), path.replace("%20", " ")))
+    let (alt, size) = split_size(alt);
+    Some(ImageLine {
+        alt,
+        path: path.replace("%20", " "),
+        size,
+    })
 }
 
-fn image_markdown(alt: &str, path: &str) -> String {
+fn image_markdown(alt: &str, path: &str, size: &Option<String>) -> String {
     let path = if path.contains(' ') { format!("<{path}>") } else { path.to_owned() };
-    format!("![{alt}]({path})")
+    match size {
+        Some(size) => format!("![{alt}|{size}]({path})"),
+        None => format!("![{alt}]({path})"),
+    }
 }
 
 impl Doc {
@@ -89,11 +131,11 @@ impl Doc {
         let mut in_fence = false;
         for line in markdown.split('\n') {
             let fence = line.trim_start().starts_with("```");
-            if !in_fence && !fence && let Some((alt, path)) = parse_image_line(line) {
+            if !in_fence && !fence && let Some(image) = parse_image_line(line) {
                 if let Some(lines) = pending.take() {
                     raw.push(Err(lines.join("\n")));
                 }
-                raw.push(Ok((alt, path)));
+                raw.push(Ok(image));
                 continue;
             }
             if fence {
@@ -114,13 +156,13 @@ impl Doc {
                     doc.blocks.push(block);
                     previous_was_text = true;
                 }
-                Ok((alt, path)) => {
+                Ok(ImageLine { alt, path, size }) => {
                     if !previous_was_text {
                         let block = doc.text_block(String::new(), true);
                         doc.blocks.push(block);
                     }
                     let uid = doc.uid();
-                    doc.blocks.push(Block::Image { uid, path, alt });
+                    doc.blocks.push(Block::Image { uid, path, alt, size });
                     previous_was_text = false;
                 }
             }
@@ -141,7 +183,7 @@ impl Doc {
                         parts.push(text.clone());
                     }
                 }
-                Block::Image { path, alt, .. } => parts.push(image_markdown(alt, path)),
+                Block::Image { path, alt, size, .. } => parts.push(image_markdown(alt, path, size)),
             }
         }
         parts.join("\n")
@@ -155,6 +197,17 @@ impl Doc {
     /// character `at`. Returns the uid of the text block after the images,
     /// where typing continues.
     pub fn insert_images(&mut self, index: usize, at: usize, images: Vec<(String, String)>) -> u64 {
+        let images = images.into_iter().map(|(alt, path)| (alt, path, None)).collect();
+        self.insert_image_blocks(index, at, images)
+    }
+
+    /// Like [`Self::insert_images`], with each image's size suffix.
+    fn insert_image_blocks(
+        &mut self,
+        index: usize,
+        at: usize,
+        images: Vec<(String, String, Option<String>)>,
+    ) -> u64 {
         let (before, after) = match &self.blocks[index] {
             Block::Text { text, .. } => {
                 let split = text.char_indices().nth(at).map_or(text.len(), |(b, _)| b);
@@ -171,9 +224,9 @@ impl Doc {
         let first = self.text_block(before, before_implicit);
         let mut new_blocks = vec![first];
         let count = images.len();
-        for (n, (alt, path)) in images.into_iter().enumerate() {
+        for (n, (alt, path, size)) in images.into_iter().enumerate() {
             let uid = self.uid();
-            new_blocks.push(Block::Image { uid, path, alt });
+            new_blocks.push(Block::Image { uid, path, alt, size });
             if n + 1 < count {
                 let between = self.text_block(String::new(), true);
                 new_blocks.push(between);
@@ -213,6 +266,46 @@ impl Doc {
         self.blocks.splice(index - 1..=index + 1, [block]);
         Some((uid, at))
     }
+
+    /// Moves the image block at `from` to character `at` of text block
+    /// `target`. Returns the uid of the text block after its new place, or
+    /// `None` if the image stays where it is.
+    pub fn move_image(&mut self, from: usize, target: u64, at: usize) -> Option<u64> {
+        let Some(Block::Image { alt, path, size, .. }) = self.blocks.get(from).cloned() else {
+            return None;
+        };
+        let (Some(Block::Text { uid: before_uid, text: before, .. }), Some(after)) =
+            (from.checked_sub(1).and_then(|i| self.blocks.get(i)), self.blocks.get(from + 1))
+        else {
+            return None;
+        };
+        let (before_uid, after_uid) = (*before_uid, after.uid());
+        let before_len = before.chars().count();
+        let before_empty = before.is_empty();
+        let in_place = (target == before_uid && at >= before_len) || (target == after_uid && at == 0);
+        if in_place {
+            return None;
+        }
+
+        let (joined, _) = self.remove_image(from)?;
+        // The text around the old place is now one block.
+        let (target, at) = if target == before_uid {
+            (joined, at)
+        } else if target == after_uid {
+            (joined, if before_empty { at } else { before_len + 1 + at })
+        } else {
+            (target, at)
+        };
+        let index = self.index_of(target)?;
+        Some(self.insert_image_blocks(index, at, vec![(alt, path, size)]))
+    }
+
+    /// Sets an image's width (Obsidian's `|300`); `None` = natural size.
+    pub fn set_image_width(&mut self, uid: u64, width: Option<u32>) {
+        if let Some(Block::Image { size, .. }) = self.blocks.iter_mut().find(|b| b.uid() == uid) {
+            *size = width.map(|w| w.to_string());
+        }
+    }
 }
 
 #[cfg(test)]
@@ -245,6 +338,7 @@ mod tests {
             "```\n![](no-es-imagen.png)\n```",
             "![[foto.png]]\ntexto",
             "![con espacio](<mis fotos/a.png>)",
+            "![foto|300](a.png)\n![|300x200](b.png)\n![a|b](c.png)",
         ] {
             let doc = Doc::parse(md);
             let back = doc.to_markdown();
@@ -272,6 +366,45 @@ mod tests {
         let (uid, at) = doc.remove_image(1).unwrap();
         assert_eq!(doc.to_markdown(), "hola\nmundo");
         assert_eq!((doc.blocks[0].uid(), at), (uid, 4));
+    }
+
+    #[test]
+    fn sizes_follow_obsidian() {
+        let doc = Doc::parse("![foto|300](a.png)\n![[b.png|120x80]]\n![a|b](c.png)");
+        let sizes: Vec<_> = doc
+            .blocks
+            .iter()
+            .filter_map(|b| match b {
+                Block::Image { alt, size, .. } => Some((alt.clone(), size_width(size))),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            sizes,
+            vec![("foto".into(), Some(300)), ("".into(), Some(120)), ("a|b".into(), None)]
+        );
+        let mut doc = doc;
+        let uid = doc.blocks[1].uid();
+        doc.set_image_width(uid, Some(450));
+        assert!(doc.to_markdown().starts_with("![foto|450](a.png)"));
+    }
+
+    #[test]
+    fn move_image_keeps_text_and_size() {
+        let mut doc = Doc::parse("uno\n![|200](a.png)\ndos\ntres");
+        // To the start of the text after it: no change.
+        let after = doc.blocks[2].uid();
+        assert_eq!(doc.move_image(1, after, 0), None);
+
+        // Into the middle of "dos\ntres", after "dos".
+        assert!(doc.move_image(1, after, 3).is_some());
+        assert_eq!(doc.to_markdown(), "uno\ndos\n![|200](a.png)\ntres");
+
+        // Back to the very start.
+        let image = doc.blocks.iter().position(|b| matches!(b, Block::Image { .. })).unwrap();
+        let first = doc.blocks[0].uid();
+        doc.move_image(image, first, 0);
+        assert_eq!(doc.to_markdown(), "![|200](a.png)\nuno\ndos\ntres");
     }
 
     #[test]

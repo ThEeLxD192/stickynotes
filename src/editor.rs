@@ -50,6 +50,8 @@ pub struct Editor {
     /// is on before egui moves it, and where a dragged file would land.
     layouts: HashMap<u64, BlockLayout>,
     images: ImageCache,
+    /// The image being moved with the mouse.
+    dragging_image: Option<u64>,
 }
 
 enum BlockLayout {
@@ -59,6 +61,9 @@ enum BlockLayout {
 
 enum Action {
     RemoveImage(usize),
+    /// The image at this index was dragged and released.
+    MoveImage(usize),
+    SetWidth(u64, Option<u32>),
     CopyImage(std::path::PathBuf),
     OpenImage(std::path::PathBuf),
     FocusEnd,
@@ -76,6 +81,7 @@ impl Editor {
             focused_text: None,
             layouts: HashMap::new(),
             images: ImageCache::default(),
+            dragging_image: None,
         }
     }
 
@@ -127,6 +133,7 @@ impl Editor {
         let empty_doc = self.doc.blocks.len() == 1
             && matches!(&self.doc.blocks[0], Block::Text { text, .. } if text.is_empty());
         let mut action = None;
+        let full_width = ui.available_width() as u32;
         ui.spacing_mut().item_spacing.y = 6.0;
 
         for index in 0..self.doc.blocks.len() {
@@ -177,15 +184,40 @@ impl Editor {
                         },
                     );
                 }
-                Block::Image { path, alt, .. } => {
+                Block::Image { path, alt, size, .. } => {
                     let file = store.resolve(path);
                     let selected = self.selected_image == Some(uid);
-                    let response = image_block(ui, &mut self.images, &file, path, alt, selected, colors);
+                    let width = crate::doc::size_width(size);
+                    let shown = image_block(ui, &mut self.images, &file, path, alt, width, selected, colors);
+                    let response = shown.response;
                     self.layouts.insert(uid, BlockLayout::Image { rect: response.rect });
-                    if response.clicked() {
+                    if let Some(width) = shown.resized_to {
+                        *size = Some(width.to_string());
+                        out.changed = true;
                         self.select_image(&ctx, uid);
                     }
+                    if response.clicked() || response.drag_started() {
+                        self.select_image(&ctx, uid);
+                    }
+                    if response.drag_started() {
+                        self.dragging_image = Some(uid);
+                    }
+                    if response.drag_stopped() && self.dragging_image == Some(uid) {
+                        self.dragging_image = None;
+                        action = Some(Action::MoveImage(index));
+                    }
+                    if self.dragging_image == Some(uid) {
+                        // Dim it while it is being moved.
+                        ui.painter().rect_filled(response.rect, 8, colors.base.gamma_multiply(0.55));
+                    }
                     response.context_menu(|ui| {
+                        if ui.button("Tamaño original").clicked() {
+                            action = Some(Action::SetWidth(uid, None));
+                        }
+                        if ui.button("Ancho completo").clicked() {
+                            action = Some(Action::SetWidth(uid, Some(full_width)));
+                        }
+                        ui.separator();
                         if ui.button("Copiar imagen").clicked() {
                             action = Some(Action::CopyImage(file.clone()));
                         }
@@ -218,6 +250,24 @@ impl Editor {
         match action {
             Some(Action::RemoveImage(index)) => {
                 self.remove_image(index);
+                out.changed = true;
+            }
+            Some(Action::MoveImage(index)) => {
+                if let Some(pointer) = ctx.input(|i| i.pointer.latest_pos()) {
+                    let (target, at) = self.drop_point(pointer);
+                    let target = self.doc.blocks[target].uid();
+                    if let Some(after) = self.doc.move_image(index, target, at)
+                        && let Some(image) = self.doc.index_of(after).and_then(|i| i.checked_sub(1))
+                    {
+                        // Keep the moved image selected.
+                        let uid = self.doc.blocks[image].uid();
+                        self.select_image(&ctx, uid);
+                        out.changed = true;
+                    }
+                }
+            }
+            Some(Action::SetWidth(uid, width)) => {
+                self.doc.set_image_width(uid, width);
                 out.changed = true;
             }
             Some(Action::CopyImage(file)) => {
@@ -361,26 +411,28 @@ impl Editor {
         self.insertion_point()
     }
 
-    /// While files are dragged over the window: an outline and a caret where
-    /// they would land.
+    /// While files are dragged over the window or an image is being moved:
+    /// a caret where they would land (and an outline, for files).
     fn paint_drop_target(&self, ui: &egui::Ui, colors: &Colors) {
-        let hovering = ui.ctx().input(|i| !i.raw.hovered_files.is_empty());
-        if !hovering {
+        let files = ui.ctx().input(|i| !i.raw.hovered_files.is_empty());
+        if !files && self.dragging_image.is_none() {
             return;
         }
         let painter = ui.ctx().layer_painter(egui::LayerId::new(
             egui::Order::Foreground,
             Id::unique("stickynotes-drop-target"),
         ));
-        let area = ui.clip_rect().shrink(4.0);
-        painter.rect_stroke(area, 10, egui::Stroke::new(2.0, colors.accent), egui::StrokeKind::Inside);
-        painter.text(
-            area.center_top() + egui::vec2(0.0, 16.0),
-            egui::Align2::CENTER_TOP,
-            "Suelta para agregar las imágenes aquí",
-            egui::FontId::proportional(13.0),
-            colors.accent,
-        );
+        if files {
+            let area = ui.clip_rect().shrink(4.0);
+            painter.rect_stroke(area, 10, egui::Stroke::new(2.0, colors.accent), egui::StrokeKind::Inside);
+            painter.text(
+                area.center_top() + egui::vec2(0.0, 16.0),
+                egui::Align2::CENTER_TOP,
+                "Suelta para agregar las imágenes aquí",
+                egui::FontId::proportional(13.0),
+                colors.accent,
+            );
+        }
         let Some(pointer) = ui.ctx().input(|i| i.pointer.latest_pos()) else {
             return;
         };
@@ -486,30 +538,64 @@ impl Editor {
     }
 }
 
-/// One image in the note. Returns its response (click to select, right
-/// click for the menu).
+/// What happened to an image block this frame.
+struct ImageBlockResponse {
+    /// Click to select, drag to move, right click for the menu.
+    response: egui::Response,
+    /// The resize handle was dragged to this width.
+    resized_to: Option<u32>,
+}
+
+/// Narrowest an image can be made, in points.
+const MIN_IMAGE_WIDTH: f32 = 64.0;
+
+/// One image in the note, with a resize handle at its bottom-right corner
+/// while hovered or selected.
+#[allow(clippy::too_many_arguments)]
 fn image_block(
     ui: &mut egui::Ui,
     cache: &mut ImageCache,
     file: &std::path::Path,
     path_in_note: &str,
     alt: &str,
+    width: Option<u32>,
     selected: bool,
     colors: &Colors,
-) -> egui::Response {
+) -> ImageBlockResponse {
+    let mut resized_to = None;
     let response = match cache.get(ui.ctx(), file) {
         Entry::Ready(texture) => {
-            let size = texture.resolution_vec2();
-            let scale = (ui.available_width() / size.x).min(MAX_IMAGE_HEIGHT / size.y).min(1.0);
-            let image = egui::Image::new((texture.id(), size * scale))
+            let natural = texture.resolution_vec2();
+            let available = ui.available_width();
+            let scale = match width {
+                Some(w) => (w as f32).min(available) / natural.x,
+                None => (available / natural.x).min(MAX_IMAGE_HEIGHT / natural.y).min(1.0),
+            };
+            let image = egui::Image::new((texture.id(), natural * scale))
                 .corner_radius(8)
-                .sense(egui::Sense::click());
+                .sense(egui::Sense::click_and_drag());
             let response = ui.add(image);
-            if !alt.is_empty() {
-                response.clone().on_hover_text(alt)
-            } else {
-                response
+
+            // Added after the image, so it wins the pointer over it.
+            let handle_rect =
+                egui::Rect::from_center_size(response.rect.right_bottom() - egui::vec2(9.0, 9.0), egui::vec2(18.0, 18.0));
+            let handle = ui.interact(handle_rect, response.id.with("resize"), egui::Sense::drag());
+            if handle.dragged() {
+                let new_width = (response.rect.width() + handle.drag_delta().x).clamp(MIN_IMAGE_WIDTH, available);
+                resized_to = Some(new_width.round() as u32);
             }
+            let pointer_near = response.hovered() || handle.hovered() || handle.dragged();
+            if selected || pointer_near {
+                let painter = ui.painter();
+                painter.circle(
+                    handle_rect.center(),
+                    if handle.hovered() || handle.dragged() { 7.0 } else { 5.5 },
+                    colors.accent,
+                    egui::Stroke::new(2.0, colors.base),
+                );
+            }
+            handle.on_hover_cursor(egui::CursorIcon::ResizeNwSe);
+            if !alt.is_empty() { response.on_hover_text(alt) } else { response }
         }
         Entry::Loading => {
             let (rect, response) =
@@ -538,7 +624,11 @@ fn image_block(
             egui::StrokeKind::Outside,
         );
     }
-    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    let cursor = if response.dragged() { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab };
+    ImageBlockResponse {
+        response: response.on_hover_cursor(cursor),
+        resized_to,
+    }
 }
 
 #[cfg(test)]
@@ -616,6 +706,79 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.dir);
         }
+    }
+
+    impl Harness {
+        /// A note whose single image (200×100) has finished loading.
+        fn with_loaded_image(name: &str, markdown_with_img: &str) -> Self {
+            let mut h = Harness::new(name, markdown_with_img);
+            let file = h.store.resolve("img.png");
+            image::RgbaImage::from_pixel(200, 100, image::Rgba([10, 120, 200, 255])).save(&file).unwrap();
+            // The first frames ran before the file existed: start over.
+            h.editor = Editor::new("nota", markdown_with_img);
+            for _ in 0..200 {
+                h.frame(vec![]);
+                if h.image_rect().is_some_and(|r| (r.width() - 200.0).abs() < 0.5) {
+                    return h;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            panic!("the image never loaded");
+        }
+
+        fn image_rect(&self) -> Option<egui::Rect> {
+            self.layouts_of_kind(|l| match l {
+                BlockLayout::Image { rect } => Some(*rect),
+                _ => None,
+            })
+        }
+
+        fn layouts_of_kind<T>(&self, f: impl Fn(&BlockLayout) -> Option<T>) -> Option<T> {
+            self.editor.doc.blocks.iter().find_map(|b| self.editor.layouts.get(&b.uid()).and_then(&f))
+        }
+
+        /// Presses at `from`, drags to `to` over a few frames, releases.
+        fn drag(&mut self, from: egui::Pos2, to: egui::Pos2) {
+            let button = |pos, pressed| Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            self.frame(vec![Event::PointerMoved(from)]);
+            self.frame(vec![button(from, true)]);
+            for step in 1..=5 {
+                let pos = from + (to - from) * (step as f32 / 5.0);
+                self.frame(vec![Event::PointerMoved(pos)]);
+            }
+            self.frame(vec![button(to, false)]);
+            self.frame(vec![]);
+        }
+    }
+
+    #[test]
+    fn dragging_an_image_moves_it() {
+        let mut h = Harness::with_loaded_image("move", "uno\n![](img.png)\ndos\ntres");
+        let image = h.image_rect().unwrap();
+        // The end of the last text block ("dos\ntres").
+        let last = h.editor.doc.blocks.last().unwrap().uid();
+        let Some(BlockLayout::Text { galley, pos }) = h.editor.layouts.get(&last) else {
+            panic!("no layout for the last block");
+        };
+        let target = *pos + galley.size() - egui::vec2(1.0, 4.0);
+        h.drag(image.center(), target);
+        assert_eq!(h.markdown(), "uno\ndos\ntres\n![](img.png)");
+        assert!(h.editor.selected_image.is_some(), "the moved image stays selected");
+    }
+
+    #[test]
+    fn the_corner_handle_resizes_and_saves_the_width() {
+        let mut h = Harness::with_loaded_image("resize", "![](img.png)");
+        let image = h.image_rect().unwrap();
+        let handle = image.right_bottom() - egui::vec2(9.0, 9.0);
+        h.drag(handle, handle - egui::vec2(80.0, 0.0));
+        assert_eq!(h.markdown(), "![|120](img.png)");
+        assert!((h.image_rect().unwrap().width() - 120.0).abs() < 0.5);
     }
 
     #[test]

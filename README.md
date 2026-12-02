@@ -21,6 +21,10 @@ Imágenes:
   copiadas en el gestor de archivos la pega donde está el cursor.
 - Arrastrar imágenes desde el gestor de archivos las suelta donde apunta el
   cursor del ratón.
+- Arrastrar una imagen la mueve a otro lugar de la nota.
+- La manija de la esquina inferior derecha cambia su tamaño. El ancho se
+  guarda como en Obsidian (`![|300](archivo.png)`); clic derecho → "Tamaño
+  original" lo quita.
 - Clic en una imagen la selecciona: `Supr`/`Backspace` la quita, `Ctrl+C` la
   copia, las flechas o `Enter` vuelven al texto. Clic derecho: copiar, abrir
   o quitar.
