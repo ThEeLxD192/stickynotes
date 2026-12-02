@@ -17,7 +17,6 @@ use smithay_client_toolkit::seat::keyboard::Modifiers as WaylandModifiers;
 use smithay_client_toolkit::seat::pointer::AxisScroll;
 use smithay_client_toolkit::seat::pointer::PointerEvent;
 use smithay_client_toolkit::seat::pointer::PointerEventKind;
-use smithay_clipboard::Clipboard;
 use std::time::Instant;
 use wayland_client::protocol::wl_pointer::AxisSource;
 use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::Shape;
@@ -30,7 +29,10 @@ pub struct WaylandToEguiInput {
     screen_width: u32,
     screen_height: u32,
     start_time: Instant,
-    clipboard: Clipboard,
+    /// Ctrl+V was pressed: the clipboard must be read.
+    paste_requested: bool,
+    /// Text egui asked to copy.
+    copied_text: Option<String>,
     last_key_utf8: Option<String>,
     has_keyboard_focus: bool,
     /// Files being dragged over the surface.
@@ -38,7 +40,7 @@ pub struct WaylandToEguiInput {
 }
 
 impl WaylandToEguiInput {
-    pub fn new(clipboard: Clipboard) -> Self {
+    pub fn new() -> Self {
         Self {
             modifiers: EguiModifiers::default(),
             pointer_pos: Pos2::ZERO,
@@ -46,7 +48,8 @@ impl WaylandToEguiInput {
             screen_width: 256,
             screen_height: 256,
             start_time: Instant::now(),
-            clipboard,
+            paste_requested: false,
+            copied_text: None,
             last_key_utf8: None,
             has_keyboard_focus: false,
             hovered_files: Vec::new(),
@@ -135,9 +138,7 @@ impl WaylandToEguiInput {
             match event.keysym {
                 Keysym::c => self.events.push(Event::Copy),
                 Keysym::x => self.events.push(Event::Cut),
-                Keysym::v => self
-                    .events
-                    .push(Event::Paste(self.clipboard.load().unwrap_or_default())),
+                Keysym::v => self.paste_requested = true,
                 _ => (),
             }
         }
@@ -204,7 +205,7 @@ impl WaylandToEguiInput {
     pub fn handle_output_command(&mut self, output: &egui::OutputCommand) {
         match output {
             egui::OutputCommand::CopyText(text) => {
-                self.clipboard.store(text.clone());
+                self.copied_text = Some(text.clone());
             }
             egui::OutputCommand::CopyImage(_image) => {
                 // Handle image copy if needed
@@ -218,6 +219,18 @@ impl WaylandToEguiInput {
                 trace!("[INPUT] OpenUrl command received: {}", url.url);
             }
         }
+    }
+
+    pub fn take_paste_request(&mut self) -> bool {
+        std::mem::take(&mut self.paste_requested)
+    }
+
+    pub fn take_copied_text(&mut self) -> Option<String> {
+        self.copied_text.take()
+    }
+
+    pub fn handle_paste_text(&mut self, text: String) {
+        self.events.push(Event::Paste(text));
     }
 
     pub fn handle_ime_enter(&mut self) {

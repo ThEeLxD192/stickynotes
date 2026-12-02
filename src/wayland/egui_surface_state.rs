@@ -17,7 +17,6 @@ use smithay_client_toolkit::reexports::csd_frame::WindowState;
 use smithay_client_toolkit::seat::keyboard::KeyEvent;
 use smithay_client_toolkit::seat::keyboard::Modifiers as WaylandModifiers;
 use smithay_client_toolkit::seat::pointer::PointerEvent;
-use smithay_clipboard::Clipboard;
 use std::num::NonZero;
 use std::ops::Deref;
 use std::ops::DerefMut;
@@ -55,8 +54,7 @@ impl<T: Into<Kind> + Clone> EguiSurfaceState<T> {
         let wl_surface = kind.get_wl_surface();
         let egui_context = Context::default();
         let renderer = EguiWgpuRenderer::new(&egui_context, wl_surface, &app.conn, &app.gpu);
-        let clipboard = unsafe { Clipboard::new(app.conn.display().id().as_ptr() as *mut _) };
-        let input_state = WaylandToEguiInput::new(clipboard);
+        let input_state = WaylandToEguiInput::new();
         let emitter = app.get_event_emitter();
         let wl_surface_clone = wl_surface.clone();
         let frame_scheduler = FrameScheduler::new(move || {
@@ -501,6 +499,11 @@ impl<T: Into<Kind> + Clone> EguiSurfaceState<T> {
                     self.process_egui_frame(ui);
                     self.request_frame();
                 }
+                WaylandEvent::PasteText(_, text) => {
+                    self.input_state.handle_paste_text(text.clone());
+                    self.process_egui_frame(ui);
+                    self.request_frame();
+                }
                 WaylandEvent::DndDrop(_, uri_list) => {
                     self.egui_context
                         .data_mut(|d| d.insert_temp(dropped_uri_list_id(), uri_list.clone()));
@@ -509,6 +512,14 @@ impl<T: Into<Kind> + Clone> EguiSurfaceState<T> {
                 }
                 _ => {}
             }
+        }
+
+        // Clipboard work the frames above asked for.
+        if let Some(text) = self.input_state.take_copied_text() {
+            app.set_clipboard_text(text);
+        }
+        if self.input_state.take_paste_request() {
+            app.request_paste(self.wl_surface().clone());
         }
     }
 }

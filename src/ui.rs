@@ -102,6 +102,25 @@ impl NotesApp {
         }
     }
 
+    /// A command from the command line or another invocation.
+    pub fn apply(&mut self, command: crate::ipc::Command) {
+        use crate::ipc::Command;
+        match command {
+            Command::Show => {}
+            Command::New => self.create(),
+            Command::Open(id) => {
+                self.save_now();
+                self.reload_list();
+                if self.notes.iter().any(|n| n.id == id) {
+                    self.open(&id);
+                    self.view = View::Notes;
+                } else {
+                    self.error = Some(format!("No existe la nota {id}"));
+                }
+            }
+        }
+    }
+
     fn create(&mut self) {
         self.save_now();
         let Some(store) = &self.store else { return };
@@ -226,7 +245,7 @@ impl NotesApp {
                 if let Some(error) = self.error.clone() {
                     ui.horizontal(|ui| {
                         ui.colored_label(self.theme.colors.danger, error);
-                        if ui.small_button("✕").clicked() {
+                        if ui.small_button("Cerrar").clicked() {
                             self.error = None;
                         }
                     });

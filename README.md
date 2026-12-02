@@ -7,9 +7,22 @@ notas en el escritorio.
 ## Uso
 
 ```sh
-cargo run --release            # abre la ventana de notas
-cargo run --release -- --font-lab   # abre directo en la prueba de fuentes
+cargo build --release
+install -Dm755 target/release/stickynotes ~/.local/bin/stickynotes
 ```
+
+```sh
+stickynotes                # abre la ventana de notas
+stickynotes new            # crea una nota y la abre
+stickynotes open <id>      # abre la nota <id> (el nombre del archivo sin .md)
+stickynotes list --json    # lista las notas: [{id, title, modified}]
+stickynotes --font-lab     # abre la prueba de fuentes
+```
+
+Solo corre una ventana: si ya está abierta, `stickynotes`, `new` y `open`
+le pasan el comando por `$XDG_RUNTIME_DIR/stickynotes.sock` en vez de abrir
+otra. Así la usa la barra de Quickshell (píldora de notas, y
+`qs ipc call notes toggle` para un atajo).
 
 El texto se escribe en markdown y se ve con estilo al vuelo (títulos,
 **negritas**, *cursivas*, `código`, listas, tareas `- [ ]`, citas, enlaces);
@@ -34,7 +47,16 @@ Imágenes:
 Atajos: `Ctrl+N` nueva nota, `Ctrl+S` guardar ya (de todos modos se guarda
 solo 0.8 s después de dejar de escribir).
 
-La ventana usa el app id `stickynotes` para las reglas de Hyprland.
+La ventana usa el app id `stickynotes` para las reglas de Hyprland, por
+ejemplo para que abra flotante:
+
+```lua
+hl.window_rule({
+    name  = "stickynotes",
+    match = { class = "^stickynotes$" },
+    float = true, size = "960 640", center = true,
+})
+```
 
 ## Dónde quedan las notas
 
@@ -60,8 +82,11 @@ de wallpaper.
 - `src/doc.rs`: la nota como bloques de texto e imagen, y su markdown.
 - `src/editor.rs`: el editor por bloques.
 - `src/markdown.rs`: estilo markdown al vuelo.
-- `src/images.rs`, `src/clipboard.rs`: carga de imágenes y portapapeles
-  (`wl-paste`/`wl-copy`).
+- `src/images.rs`, `src/clipboard.rs`: carga de imágenes y portapapeles de
+  imágenes (`wl-paste`/`wl-copy`). El texto se copia y pega por el mismo
+  `wl_data_device` que recibe los archivos arrastrados: el compositor entrega
+  el arrastre a uno solo por cliente.
+- `src/ipc.rs`: instancia única y comandos desde otra invocación.
 - `src/theme.rs`: colores del wallpaper.
 - `src/fonts.rs`: fuentes del sistema y variantes de la prueba de fuentes.
 - `src/ui.rs`: la ventana.

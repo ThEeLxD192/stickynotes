@@ -12,7 +12,6 @@ egui-wgpu = "0.38"
 
 # Wayland backend (src/wayland, adapted from wayapp)
 smithay-client-toolkit = "0.21.1"
-smithay-clipboard = "0.7.3"
 wayland-backend = { version = "0.3.17", features = ["client_system"] }
 wayland-client = "0.31.15"
 wayland-protocols = "0.32.13"

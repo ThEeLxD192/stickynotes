@@ -8,6 +8,7 @@ use smithay_client_toolkit::compositor::CompositorState;
 use smithay_client_toolkit::data_device_manager::DataDeviceManagerState;
 use smithay_client_toolkit::data_device_manager::WritePipe;
 use smithay_client_toolkit::data_device_manager::data_device::DataDevice;
+use smithay_client_toolkit::data_device_manager::data_source::CopyPasteSource;
 use smithay_client_toolkit::data_device_manager::data_device::DataDeviceHandler;
 use smithay_client_toolkit::data_device_manager::data_offer::DataOfferHandler;
 use smithay_client_toolkit::data_device_manager::data_offer::DragOffer;
@@ -45,7 +46,6 @@ use smithay_client_toolkit::shell::xdg::window::WindowHandler;
 use smithay_client_toolkit::shm::Shm;
 use smithay_client_toolkit::shm::ShmHandler;
 use smithay_client_toolkit::subcompositor::SubcompositorState;
-use smithay_clipboard::Clipboard;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -127,7 +127,13 @@ pub enum WaylandEvent {
     DndLeave(WlSurface),
     /// Files dropped on the surface, as a `text/uri-list`.
     DndDrop(WlSurface, String),
+    /// Text for a paste requested with [`Application::request_paste`]
+    /// (empty when the clipboard holds no text).
+    PasteText(WlSurface, String),
 }
+
+/// Text MIME types, most preferred first.
+const TEXT_MIME_TYPES: &[&str] = &["text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "TEXT", "STRING"];
 
 /// The only drag-and-drop payload accepted: files.
 const URI_LIST: &str = "text/uri-list";
@@ -154,6 +160,7 @@ impl WaylandEvent {
             WaylandEvent::DndMotion(s, _, _) => Some(s),
             WaylandEvent::DndLeave(s) => Some(s),
             WaylandEvent::DndDrop(s, _) => Some(s),
+            WaylandEvent::PasteText(s, _) => Some(s),
             _ => None,
         }
     }
@@ -187,7 +194,6 @@ pub struct Application {
     pub subcompositor_state: SubcompositorState,
     pub xdg_shell: XdgShell,
     pub layer_shell: LayerShell,
-    pub clipboard: Clipboard,
     pub viewporter: SimpleGlobal<WpViewporter, 1>,
     pub text_input_manager: Option<SimpleGlobal<ZwpTextInputManagerV3, 1>>,
     pub text_input: Option<ZwpTextInputV3>,
@@ -202,6 +208,10 @@ pub struct Application {
     data_device_manager: Option<DataDeviceManagerState>,
     data_device: Option<DataDevice>,
     dnd_surface: Option<WlSurface>,
+    /// The text we put in the clipboard, while we still own it.
+    selection: Option<(CopyPasteSource, String)>,
+    /// Serial of the latest key or button press: setting the clipboard needs it.
+    last_input_serial: u32,
     dispatcher: Option<InternalDispatcherThread>,
     dispatch_fn: Arc<dyn Fn(DispatchToken) + Send + Sync + 'static>,
 }
@@ -233,8 +243,9 @@ impl Application {
         // 1>::bind(&globals, &qh) .expect("zwp_text_input_manager_v3 not
         // available");
 
-        let clipboard = unsafe { Clipboard::new(conn.display().id().as_ptr() as *mut _) };
-        // Optional: without it, files can't be dropped on the windows.
+        // One data device serves both the clipboard and drag and drop: the
+        // compositor delivers a drag to only one data device per client.
+        // Optional: without it there is no clipboard nor dropping files.
         let data_device_manager = DataDeviceManagerState::bind(&globals, &qh).ok();
 
         Self {
@@ -250,7 +261,6 @@ impl Application {
             compositor_state,
             xdg_shell,
             layer_shell,
-            clipboard,
             viewporter,
             text_input_manager: None,
             text_input: None,
@@ -263,6 +273,8 @@ impl Application {
             data_device_manager,
             data_device: None,
             dnd_surface: None,
+            selection: None,
+            last_input_serial: 0,
             dispatcher: None,
             dispatch_fn: Arc::new(dispatch_fn),
         }
@@ -653,6 +665,7 @@ impl PointerHandler for Application {
                     self.last_pointer_enter_serial = Some(serial);
                     self.last_pointer = Some(pointer.clone());
                 }
+                PointerEventKind::Press { serial, .. } => self.last_input_serial = serial,
                 _ => {}
             }
 
@@ -703,9 +716,10 @@ impl KeyboardHandler for Application {
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
         _keyboard: &WlKeyboard,
-        _serial: u32,
+        serial: u32,
         event: KeyEvent,
     ) {
+        self.last_input_serial = serial;
         trace!("[MAIN] Key pressed: keycode={}", event.raw_code);
         self.push_wayland_event(WaylandEvent::KeyPress(event.clone()));
     }
@@ -963,7 +977,10 @@ impl DataDeviceHandler for Application {
         let Some(offer) = self.drag_offer() else {
             return; // A drag from inside this app.
         };
-        let has_files = offer.with_mime_types(|types| types.iter().any(|t| t == URI_LIST));
+        let has_files = offer.with_mime_types(|types| {
+            log::debug!("[DND] enter, offered types: {types:?}");
+            types.iter().any(|t| t == URI_LIST)
+        });
         if has_files {
             offer.accept_mime_type(offer.serial, Some(URI_LIST.to_owned()));
             offer.set_actions(DndAction::Copy, DndAction::Copy);
@@ -995,10 +1012,11 @@ impl DataDeviceHandler for Application {
     }
 
     fn selection(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _data_device: &WlDataDevice) {
-        // The clipboard is handled by smithay-clipboard.
+        // Read on demand, in `request_paste`.
     }
 
     fn drop_performed(&mut self, conn: &Connection, _qh: &QueueHandle<Self>, _data_device: &WlDataDevice) {
+        log::debug!("[DND] drop (accepted: {})", self.dnd_surface.is_some());
         let Some(surface) = self.dnd_surface.take() else { return };
         let Some(offer) = self.drag_offer() else { return };
         self.push_wayland_event(WaylandEvent::DndLeave(surface.clone()));
@@ -1019,7 +1037,9 @@ impl DataDeviceHandler for Application {
             use std::io::Read;
             let mut pipe = pipe;
             let mut uri_list = String::new();
-            if let Err(e) = pipe.read_to_string(&mut uri_list) {
+            let read = pipe.read_to_string(&mut uri_list);
+            log::debug!("[DND] read {} bytes, action {:?}", uri_list.len(), offer.selected_action);
+            if let Err(e) = read {
                 log::warn!("[DND] Reading the dropped files failed: {e}");
             }
             if offer.selected_action == DndAction::Copy {
@@ -1055,11 +1075,80 @@ impl DataOfferHandler for Application {
     }
 }
 
-/// Required by the data device dispatch; this app never offers data.
+// ----------------------------------------------------------------
+// Clipboard (text)
+// ----------------------------------------------------------------
+
+impl Application {
+    /// Puts text in the clipboard.
+    pub fn set_clipboard_text(&mut self, text: String) {
+        let (Some(manager), Some(device)) = (&self.data_device_manager, &self.data_device) else {
+            return;
+        };
+        let source = manager.create_copy_paste_source(&self.qh, TEXT_MIME_TYPES.iter().copied());
+        source.set_selection(device, self.last_input_serial);
+        self.selection = Some((source, text));
+        let _ = self.conn.flush();
+    }
+
+    /// Reads the clipboard's text for `surface`; it arrives as a
+    /// [`WaylandEvent::PasteText`].
+    pub fn request_paste(&mut self, surface: WlSurface) {
+        let emitter = self.get_event_emitter();
+        if let Some((_, text)) = &self.selection {
+            // Our own text: reading it through a pipe would wait on ourselves.
+            emitter.emit_events(vec![WaylandEvent::PasteText(surface, text.clone())]);
+            return;
+        }
+        let offer = self.data_device.as_ref().and_then(|d| d.data().selection_offer());
+        let receiving = offer.and_then(|offer| {
+            let mime = offer.with_mime_types(|types| {
+                TEXT_MIME_TYPES.iter().find(|m| types.iter().any(|t| t == **m)).map(|m| m.to_string())
+            })?;
+            offer.receive(mime).ok()
+        });
+        let Some(mut pipe) = receiving else {
+            emitter.emit_events(vec![WaylandEvent::PasteText(surface, String::new())]);
+            return;
+        };
+        let _ = self.conn.flush();
+        std::thread::spawn(move || {
+            use std::io::Read;
+            let mut bytes = Vec::new();
+            let _ = pipe.read_to_end(&mut bytes);
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            emitter.emit_events(vec![WaylandEvent::PasteText(surface, text)]);
+        });
+    }
+
+    fn owns(&self, source: &WlDataSource) -> bool {
+        self.selection.as_ref().is_some_and(|(s, _)| s.inner() == source)
+    }
+}
+
 impl DataSourceHandler for Application {
     fn accept_mime(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataSource, _: Option<String>) {}
-    fn send_request(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataSource, _: String, _: WritePipe) {}
-    fn cancelled(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataSource) {}
+
+    fn send_request(&mut self, _: &Connection, _: &QueueHandle<Self>, source: &WlDataSource, _mime: String, pipe: WritePipe) {
+        let Some((_, text)) = self.selection.as_ref().filter(|_| self.owns(source)) else {
+            return;
+        };
+        let text = text.clone();
+        // The reader may be slow; don't block the event loop on it.
+        std::thread::spawn(move || {
+            use std::io::Write;
+            let mut pipe = pipe;
+            let _ = pipe.write_all(text.as_bytes());
+        });
+    }
+
+    fn cancelled(&mut self, _: &Connection, _: &QueueHandle<Self>, source: &WlDataSource) {
+        // Someone else copied something: the clipboard is no longer ours.
+        // Dropping the source destroys it.
+        if self.owns(source) {
+            self.selection = None;
+        }
+    }
     fn dnd_dropped(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataSource) {}
     fn dnd_finished(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataSource) {}
     fn action(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataSource, _: DndAction) {}
