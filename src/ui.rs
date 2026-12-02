@@ -1,9 +1,9 @@
 //! The editor window: note list on the left, the open note on the right.
 
+use crate::editor::Editor;
 use crate::fonts;
 use crate::store::NoteMeta;
 use crate::store::Store;
-use crate::store::title_of;
 use crate::theme::ThemeWatcher;
 use egui::FontFamily;
 use egui::FontId;
@@ -27,8 +27,7 @@ pub struct NotesApp {
     store: Option<Store>,
     error: Option<String>,
     notes: Vec<NoteMeta>,
-    current: Option<String>,
-    text: String,
+    editor: Option<Editor>,
     dirty_since: Option<Instant>,
     view: View,
     theme: ThemeWatcher,
@@ -41,8 +40,7 @@ impl NotesApp {
             store: None,
             error: None,
             notes: Vec::new(),
-            current: None,
-            text: String::new(),
+            editor: None,
             dirty_since: None,
             view,
             theme: ThemeWatcher::new(),
@@ -59,6 +57,10 @@ impl NotesApp {
         app
     }
 
+    fn current_id(&self) -> Option<String> {
+        self.editor.as_ref().map(|e| e.note_id().to_owned())
+    }
+
     fn reload_list(&mut self) {
         let Some(store) = &self.store else { return };
         match store.list() {
@@ -72,13 +74,15 @@ impl NotesApp {
         if self.dirty_since.is_none() {
             return;
         }
-        let (Some(store), Some(id)) = (&self.store, &self.current) else {
+        let (Some(store), Some(editor)) = (&self.store, &self.editor) else {
             return;
         };
-        match store.save(id, &self.text) {
+        let id = editor.note_id();
+        match store.save(id, &editor.doc.to_markdown()) {
             Ok(()) => {
                 self.dirty_since = None;
-                if let Some(meta) = self.notes.iter_mut().find(|n| &n.id == id) {
+                if let Some(meta) = self.notes.iter_mut().find(|n| n.id == id) {
+                    meta.title = editor.title();
                     meta.modified = SystemTime::now();
                 }
             }
@@ -91,8 +95,7 @@ impl NotesApp {
         let Some(store) = &self.store else { return };
         match store.load(id) {
             Ok(text) => {
-                self.current = Some(id.to_owned());
-                self.text = text;
+                self.editor = Some(Editor::new(id, &text));
                 self.dirty_since = None;
             }
             Err(e) => self.error = Some(format!("No se pudo abrir la nota: {e}")),
@@ -113,15 +116,14 @@ impl NotesApp {
     }
 
     fn trash_current(&mut self) {
-        let (Some(store), Some(id)) = (&self.store, self.current.clone()) else {
+        let (Some(store), Some(id)) = (&self.store, self.current_id()) else {
             return;
         };
         if let Err(e) = store.trash(&id) {
             self.error = Some(format!("No se pudo borrar la nota: {e}"));
             return;
         }
-        self.current = None;
-        self.text.clear();
+        self.editor = None;
         self.dirty_since = None;
         self.reload_list();
         if let Some(first) = self.notes.first().map(|n| n.id.clone()) {
@@ -202,7 +204,7 @@ impl NotesApp {
                     if ui.button("+ Nueva").on_hover_text("Ctrl+N").clicked() {
                         self.create();
                     }
-                    let can_delete = self.current.is_some() && self.view == View::Notes;
+                    let can_delete = self.editor.is_some() && self.view == View::Notes;
                     if ui
                         .add_enabled(can_delete, egui::Button::new("Borrar"))
                         .on_hover_text("La nota se mueve a la papelera (notes/.trash)")
@@ -216,7 +218,7 @@ impl NotesApp {
                             self.view = if lab { View::Notes } else { View::FontLab };
                         }
                         let status = if self.dirty_since.is_some() { "Guardando…" } else { "Guardado" };
-                        if self.current.is_some() && self.view == View::Notes {
+                        if self.editor.is_some() && self.view == View::Notes {
                             ui.label(RichText::new(status).color(self.theme.colors.text_weak).small());
                         }
                     });
@@ -246,10 +248,13 @@ impl NotesApp {
                         ui.add_space(8.0);
                         ui.label(RichText::new("Todavía no hay notas.").color(colors.text_weak));
                     }
+                    let open = self.editor.as_ref().map(|e| (e.note_id(), e.title()));
                     for note in &self.notes {
-                        let selected = self.current.as_deref() == Some(note.id.as_str());
                         // The open note shows its live title, before it is saved.
-                        let title = if selected { title_of(&self.text) } else { note.title.clone() };
+                        let (selected, title) = match &open {
+                            Some((id, title)) if *id == note.id => (true, title.clone()),
+                            _ => (false, note.title.clone()),
+                        };
                         let fill = if selected { colors.card_active } else { colors.card };
                         let response = egui::Frame::new()
                             .fill(fill)
@@ -285,27 +290,25 @@ impl NotesApp {
     }
 
     fn editor(&mut self, ui: &mut egui::Ui) {
-        if self.current.is_none() {
+        let (Some(editor), Some(store)) = (&mut self.editor, &self.store) else {
             ui.centered_and_justified(|ui| {
                 ui.label(
                     RichText::new("Crea una nota con + Nueva (Ctrl+N)").color(self.theme.colors.text_weak),
                 );
             });
             return;
+        };
+        let colors = self.theme.colors;
+        let out = egui::ScrollArea::vertical()
+            .auto_shrink(false)
+            .show(ui, |ui| editor.ui(ui, store, &colors))
+            .inner;
+        if out.changed {
+            self.dirty_since = Some(Instant::now());
         }
-        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-            let response = ui.add(
-                egui::TextEdit::multiline(&mut self.text)
-                    .frame(egui::Frame::NONE)
-                    .desired_width(f32::INFINITY)
-                    .desired_rows(20)
-                    .lock_focus(true)
-                    .hint_text("Escribe aquí… La primera línea es el título."),
-            );
-            if response.changed() {
-                self.dirty_since = Some(Instant::now());
-            }
-        });
+        if out.error.is_some() {
+            self.error = out.error;
+        }
     }
 }
 

@@ -33,6 +33,8 @@ pub struct WaylandToEguiInput {
     clipboard: Clipboard,
     last_key_utf8: Option<String>,
     has_keyboard_focus: bool,
+    /// Files being dragged over the surface.
+    hovered_files: Vec<egui::HoveredFile>,
 }
 
 impl WaylandToEguiInput {
@@ -47,6 +49,7 @@ impl WaylandToEguiInput {
             clipboard,
             last_key_utf8: None,
             has_keyboard_focus: false,
+            hovered_files: Vec::new(),
         }
     }
 
@@ -99,6 +102,22 @@ impl WaylandToEguiInput {
                 }
             }
         }
+    }
+
+    /// A drag with files moved over the surface (or entered it).
+    pub fn handle_dnd_motion(&mut self, x: f64, y: f64) {
+        if self.hovered_files.is_empty() {
+            self.hovered_files.push(egui::HoveredFile {
+                path: None,
+                mime: "text/uri-list".to_owned(),
+            });
+        }
+        self.pointer_pos = Pos2::new(x as f32, y as f32);
+        self.events.push(Event::PointerMoved(self.pointer_pos));
+    }
+
+    pub fn handle_dnd_leave(&mut self) {
+        self.hovered_files.clear();
     }
 
     pub fn handle_keyboard_enter(&mut self) {
@@ -175,7 +194,7 @@ impl WaylandToEguiInput {
             time: Some(self.start_time.elapsed().as_secs_f64()),
             predicted_dt: 1.0 / 60.0,
             events,
-            hovered_files: Vec::new(),
+            hovered_files: self.hovered_files.clone(),
             dropped_files: Vec::new(),
             focused: self.has_keyboard_focus,
             ..Default::default()

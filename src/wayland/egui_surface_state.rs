@@ -54,7 +54,7 @@ impl<T: Into<Kind> + Clone> EguiSurfaceState<T> {
         let kind = t.clone().into();
         let wl_surface = kind.get_wl_surface();
         let egui_context = Context::default();
-        let renderer = EguiWgpuRenderer::new(&egui_context, wl_surface, &app.conn);
+        let renderer = EguiWgpuRenderer::new(&egui_context, wl_surface, &app.conn, &app.gpu);
         let clipboard = unsafe { Clipboard::new(app.conn.display().id().as_ptr() as *mut _) };
         let input_state = WaylandToEguiInput::new(clipboard);
         let emitter = app.get_event_emitter();
@@ -491,10 +491,35 @@ impl<T: Into<Kind> + Clone> EguiSurfaceState<T> {
                 WaylandEvent::ImeDone(_serial) => {
                     // It doesn't seem to need this?
                 }
+                WaylandEvent::DndEnter(_, x, y) | WaylandEvent::DndMotion(_, x, y) => {
+                    self.input_state.handle_dnd_motion(*x, *y);
+                    self.process_egui_frame(ui);
+                    self.request_frame();
+                }
+                WaylandEvent::DndLeave(_) => {
+                    self.input_state.handle_dnd_leave();
+                    self.process_egui_frame(ui);
+                    self.request_frame();
+                }
+                WaylandEvent::DndDrop(_, uri_list) => {
+                    self.egui_context
+                        .data_mut(|d| d.insert_temp(dropped_uri_list_id(), uri_list.clone()));
+                    self.process_egui_frame(ui);
+                    self.request_frame();
+                }
                 _ => {}
             }
         }
     }
+}
+
+fn dropped_uri_list_id() -> egui::Id {
+    egui::Id::unique("wayland-dropped-uri-list")
+}
+
+/// Files dropped on the surface since the last call, as a `text/uri-list`.
+pub fn take_dropped_uri_list(ctx: &Context) -> Option<String> {
+    ctx.data_mut(|d| d.remove_temp::<String>(dropped_uri_list_id()))
 }
 
 impl<T: Into<Kind> + Clone> Deref for EguiSurfaceState<T> {

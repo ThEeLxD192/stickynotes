@@ -1,4 +1,9 @@
+mod clipboard;
+mod doc;
+mod editor;
 mod fonts;
+mod images;
+mod markdown;
 mod store;
 mod theme;
 mod ui;

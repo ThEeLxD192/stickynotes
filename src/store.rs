@@ -88,18 +88,81 @@ impl Store {
         Ok(id)
     }
 
-    /// Moves the note to the trash folder instead of deleting it.
+    /// Moves the note, and its attachments, to the trash folder instead of
+    /// deleting them.
     pub fn trash(&self, id: &str) -> io::Result<()> {
         let trash = self.dir.join(".trash");
         fs::create_dir_all(&trash)?;
-        let mut target = trash.join(format!("{id}.md"));
-        let mut n = 2;
-        while target.exists() {
-            target = trash.join(format!("{id}_{n}.md"));
-            n += 1;
+        let note = free_path(&trash, id, ".md");
+        let attachments = self.attachments_dir(id);
+        if attachments.is_dir() {
+            let trash_attachments = trash.join(ATTACHMENTS);
+            fs::create_dir_all(&trash_attachments)?;
+            fs::rename(&attachments, free_path(&trash_attachments, id, ""))?;
         }
-        fs::rename(self.path(id), target)
+        fs::rename(self.path(id), note)
     }
+
+    fn attachments_dir(&self, id: &str) -> PathBuf {
+        self.dir.join(ATTACHMENTS).join(id)
+    }
+
+    /// Where an image path written in a note points to.
+    pub fn resolve(&self, path_in_note: &str) -> PathBuf {
+        self.dir.join(path_in_note)
+    }
+
+    /// Stores image bytes for a note; returns the path to write in it.
+    pub fn add_attachment(&self, id: &str, stem: &str, ext: &str, bytes: &[u8]) -> io::Result<String> {
+        let dir = self.attachments_dir(id);
+        fs::create_dir_all(&dir)?;
+        let target = free_path(&dir, &sanitize(stem), &format!(".{ext}"));
+        fs::write(&target, bytes)?;
+        self.relative(&target)
+    }
+
+    /// Copies an image file into the note's attachments, so the notes
+    /// folder stays self-contained.
+    pub fn import_attachment(&self, id: &str, source: &std::path::Path) -> io::Result<String> {
+        let dir = self.attachments_dir(id);
+        fs::create_dir_all(&dir)?;
+        let stem = source.file_stem().and_then(|s| s.to_str()).unwrap_or("imagen");
+        let ext = source.extension().and_then(|s| s.to_str()).unwrap_or("png").to_ascii_lowercase();
+        let target = free_path(&dir, &sanitize(stem), &format!(".{ext}"));
+        fs::copy(source, &target)?;
+        self.relative(&target)
+    }
+
+    fn relative(&self, path: &std::path::Path) -> io::Result<String> {
+        path.strip_prefix(&self.dir)
+            .ok()
+            .and_then(|p| p.to_str())
+            .map(str::to_owned)
+            .ok_or_else(|| io::Error::other("ruta de adjunto inválida"))
+    }
+}
+
+const ATTACHMENTS: &str = "attachments";
+
+/// `dir/name+suffix`, or `dir/name_2+suffix`... if taken.
+fn free_path(dir: &std::path::Path, name: &str, suffix: &str) -> PathBuf {
+    let mut target = dir.join(format!("{name}{suffix}"));
+    let mut n = 2;
+    while target.exists() {
+        target = dir.join(format!("{name}_{n}{suffix}"));
+        n += 1;
+    }
+    target
+}
+
+/// A file name safe in markdown links: letters, digits, `-` and `_`.
+fn sanitize(stem: &str) -> String {
+    let clean: String = stem
+        .chars()
+        .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+        .collect();
+    let clean = clean.trim_matches('-');
+    if clean.is_empty() { "imagen".to_owned() } else { clean.chars().take(60).collect() }
 }
 
 /// The first non-empty line, without markdown heading marks.
@@ -143,7 +206,12 @@ mod tests {
         assert!(titles.contains(&"Compras".to_owned()));
         assert_eq!(titles.len(), 2, "temporary files are not listed");
 
+        let rel = store.add_attachment(&a, "pegado 1", "png", b"png").unwrap();
+        assert_eq!(rel, format!("attachments/{a}/pegado-1.png"));
+        assert!(store.resolve(&rel).is_file());
+
         store.trash(&a).unwrap();
+        assert!(dir.join(".trash/attachments").join(&a).join("pegado-1.png").is_file());
         let ids: Vec<_> = store.list().unwrap().into_iter().map(|n| n.id).collect();
         assert_eq!(ids, vec![b]);
         assert!(dir.join(".trash").join(format!("{a}.md")).exists());

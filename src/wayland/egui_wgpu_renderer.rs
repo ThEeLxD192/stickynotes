@@ -14,6 +14,8 @@ use raw_window_handle::RawWindowHandle;
 use raw_window_handle::WaylandDisplayHandle;
 use raw_window_handle::WaylandWindowHandle;
 use std::ptr::NonNull;
+use std::sync::Arc;
+use std::sync::OnceLock;
 use wayland_client::Connection;
 use wayland_client::Proxy;
 use wayland_client::protocol::wl_surface::WlSurface;
@@ -31,20 +33,63 @@ use wayland_client::protocol::wl_surface::WlSurface;
 //    draws the EGUI shapes / textures and presents. Skips silently if
 //    suspended.
 
+/// The GPU objects every surface shares: one device for the whole app, so
+/// each extra window or pinned note costs only its swapchain.
+pub struct Gpu {
+    instance: wgpu::Instance,
+    adapter: wgpu::Adapter,
+    device: Device,
+    queue: Queue,
+}
+
+impl Gpu {
+    /// Creates the GPU on first use, picking an adapter that can present to
+    /// `wl_surface`; returns it with a wgpu surface for that `wl_surface`.
+    fn get_or_create(
+        cell: &OnceLock<Arc<Gpu>>,
+        conn: &Connection,
+        wl_surface: &WlSurface,
+    ) -> (Arc<Gpu>, Surface<'static>) {
+        if let Some(gpu) = cell.get() {
+            let surface = EguiWgpuRenderer::create_wgpu_surface(&gpu.instance, conn, wl_surface);
+            return (gpu.clone(), surface);
+        }
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::all(),
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
+        let surface = EguiWgpuRenderer::create_wgpu_surface(&instance, conn, wl_surface);
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            compatible_surface: Some(&surface),
+            ..Default::default()
+        }))
+        .expect("Failed to find a suitable adapter");
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            memory_hints: wgpu::MemoryHints::MemoryUsage,
+            ..Default::default()
+        }))
+        .expect("Failed to request WGPU device");
+        let gpu = Arc::new(Gpu {
+            instance,
+            adapter,
+            device,
+            queue,
+        });
+        let _ = cell.set(gpu.clone());
+        (gpu, surface)
+    }
+}
+
 /// WGPU renderer for EGUI.
 pub struct EguiWgpuRenderer {
     egui_context: Context,
     egui_renderer: Renderer,
 
-    // Fields are dropped in declaration order. `wgpu_surface` must come before
-    // `wgpu_device`, and `wgpu_device` before `wgpu_instance` — otherwise the
-    // surface cleanup will panic trying to access a device that no longer
-    // exists.
+    // Fields are dropped in declaration order: the surface must go before
+    // the device it was configured with, which lives in `gpu`.
     wgpu_surface: Option<Surface<'static>>,
-    wgpu_device: Device,
-    wgpu_queue: Queue,
     wgpu_surface_config: Option<SurfaceConfiguration>,
-    wgpu_instance: wgpu::Instance,
+    gpu: Arc<Gpu>,
     output_format: TextureFormat,
     width: u32,
     height: u32,
@@ -57,29 +102,11 @@ impl EguiWgpuRenderer {
         egui_context: &Context,
         wl_surface: &WlSurface,
         conn: &Connection,
+        gpu: &OnceLock<Arc<Gpu>>,
     ) -> EguiWgpuRenderer {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::all(),
-            ..wgpu::InstanceDescriptor::new_without_display_handle()
-        });
+        let (gpu, surface) = Gpu::get_or_create(gpu, conn, wl_surface);
 
-        let surface = Self::create_wgpu_surface(&instance, conn, wl_surface);
-
-        let adapter =
-            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                compatible_surface: Some(&surface),
-                ..Default::default()
-            }))
-            .expect("Failed to find a suitable adapter");
-
-        let (wgpu_device, wgpu_queue) =
-            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-                memory_hints: wgpu::MemoryHints::MemoryUsage,
-                ..Default::default()
-            }))
-            .expect("Failed to request WGPU device");
-
-        let caps = surface.get_capabilities(&adapter);
+        let caps = surface.get_capabilities(&gpu.adapter);
         // egui blends in gamma space and expects a non-sRGB target; an sRGB
         // one washes out colors and makes text look thin. Float formats are
         // linear too, so only the 8-bit UNORM formats qualify.
@@ -91,7 +118,7 @@ impl EguiWgpuRenderer {
             .unwrap_or(wgpu::TextureFormat::Bgra8Unorm);
 
         let egui_renderer = Renderer::new(
-            &wgpu_device,
+            &gpu.device,
             output_format,
             RendererOptions {
                 msaa_samples: 1,
@@ -104,15 +131,13 @@ impl EguiWgpuRenderer {
             egui_context: egui_context.clone(),
             egui_renderer,
             wgpu_surface: Some(surface),
-            wgpu_device,
-            wgpu_queue,
             wgpu_surface_config: None,
+            gpu,
             output_format,
             width: 0,
             height: 0,
             wl_surface: wl_surface.clone(),
             wl_conn: conn.clone(),
-            wgpu_instance: instance,
         }
     }
 
@@ -135,7 +160,7 @@ impl EguiWgpuRenderer {
         if self.wgpu_surface.is_none() {
             log::trace!("[EGUI] Resuming WGPU surface");
             self.wgpu_surface = Some(Self::create_wgpu_surface(
-                &self.wgpu_instance,
+                &self.gpu.instance,
                 &self.wl_conn,
                 &self.wl_surface,
             ));
@@ -192,7 +217,7 @@ impl EguiWgpuRenderer {
             desired_maximum_frame_latency: 2,
         };
         if let Some(surface) = &self.wgpu_surface {
-            surface.configure(&self.wgpu_device, &config);
+            surface.configure(&self.gpu.device, &config);
         }
         self.wgpu_surface_config = Some(config);
     }
@@ -224,7 +249,7 @@ impl EguiWgpuRenderer {
                 wgpu::CurrentSurfaceTexture::Lost => {
                     log::warn!("[EGUI] Surface was lost, recreating and reconfiguring");
                     self.wgpu_surface = Some(Self::create_wgpu_surface(
-                        &self.wgpu_instance,
+                        &self.gpu.instance,
                         &self.wl_conn,
                         &self.wl_surface,
                     ));
@@ -311,7 +336,7 @@ impl EguiWgpuRenderer {
         let texture_view = surface_texture
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
-        let mut encoder = self.wgpu_device.create_command_encoder(&Default::default());
+        let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
 
         // Clear pass
         let _ = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -339,8 +364,8 @@ impl EguiWgpuRenderer {
         for (id, image_deltas) in &egui_fulloutput.textures_delta.set {
             for image_delta in image_deltas {
                 self.egui_renderer.update_texture(
-                    &self.wgpu_device,
-                    &self.wgpu_queue,
+                    &self.gpu.device,
+                    &self.gpu.queue,
                     *id,
                     image_delta,
                 );
@@ -348,8 +373,8 @@ impl EguiWgpuRenderer {
         }
 
         self.egui_renderer.update_buffers(
-            &self.wgpu_device,
-            &self.wgpu_queue,
+            &self.gpu.device,
+            &self.gpu.queue,
             &mut encoder,
             &tris,
             &screen_descriptor,
@@ -378,13 +403,13 @@ impl EguiWgpuRenderer {
             .render(&mut rpass.forget_lifetime(), &tris, &screen_descriptor);
 
         // Submit before freeing textures because the commands may still reference them.
-        self.wgpu_queue.submit(Some(encoder.finish()));
+        self.gpu.queue.submit(Some(encoder.finish()));
         for id in &egui_fulloutput.textures_delta.free {
             self.egui_renderer.free_texture(id);
         }
         egui_fulloutput.textures_delta.clear();
 
         // Present after submitting the frame.
-        self.wgpu_queue.present(surface_texture);
+        self.gpu.queue.present(surface_texture);
     }
 }

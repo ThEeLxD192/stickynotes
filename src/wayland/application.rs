@@ -5,6 +5,13 @@
 use log::trace;
 use smithay_client_toolkit::compositor::CompositorHandler;
 use smithay_client_toolkit::compositor::CompositorState;
+use smithay_client_toolkit::data_device_manager::DataDeviceManagerState;
+use smithay_client_toolkit::data_device_manager::WritePipe;
+use smithay_client_toolkit::data_device_manager::data_device::DataDevice;
+use smithay_client_toolkit::data_device_manager::data_device::DataDeviceHandler;
+use smithay_client_toolkit::data_device_manager::data_offer::DataOfferHandler;
+use smithay_client_toolkit::data_device_manager::data_offer::DragOffer;
+use smithay_client_toolkit::data_device_manager::data_source::DataSourceHandler;
 use smithay_client_toolkit::delegate_registry;
 use smithay_client_toolkit::dispatch2::Dispatch2;
 use smithay_client_toolkit::output::OutputHandler;
@@ -51,6 +58,9 @@ use wayland_client::EventQueue;
 use wayland_client::Proxy;
 use wayland_client::QueueHandle;
 use wayland_client::globals::registry_queue_init;
+use wayland_client::protocol::wl_data_device::WlDataDevice;
+use wayland_client::protocol::wl_data_device_manager::DndAction;
+use wayland_client::protocol::wl_data_source::WlDataSource;
 use wayland_client::protocol::wl_keyboard::WlKeyboard;
 use wayland_client::protocol::wl_output;
 use wayland_client::protocol::wl_output::WlOutput;
@@ -111,7 +121,16 @@ pub enum WaylandEvent {
     ImeDeleteSurroundingText(u32, u32),
     /// Signals that a complete set of IME events has been sent for this serial.
     ImeDone(u32),
+    /// A drag carrying files entered the surface, at this position.
+    DndEnter(WlSurface, f64, f64),
+    DndMotion(WlSurface, f64, f64),
+    DndLeave(WlSurface),
+    /// Files dropped on the surface, as a `text/uri-list`.
+    DndDrop(WlSurface, String),
 }
+
+/// The only drag-and-drop payload accepted: files.
+const URI_LIST: &str = "text/uri-list";
 
 impl WaylandEvent {
     pub fn get_wl_surface(&self) -> Option<&WlSurface> {
@@ -131,6 +150,10 @@ impl WaylandEvent {
             WaylandEvent::PointerEvent((s, _, _)) => Some(s),
             WaylandEvent::ImeEnter(s) => Some(s),
             WaylandEvent::ImeLeave(s) => Some(s),
+            WaylandEvent::DndEnter(s, _, _) => Some(s),
+            WaylandEvent::DndMotion(s, _, _) => Some(s),
+            WaylandEvent::DndLeave(s) => Some(s),
+            WaylandEvent::DndDrop(s, _) => Some(s),
             _ => None,
         }
     }
@@ -168,12 +191,17 @@ pub struct Application {
     pub viewporter: SimpleGlobal<WpViewporter, 1>,
     pub text_input_manager: Option<SimpleGlobal<ZwpTextInputManagerV3, 1>>,
     pub text_input: Option<ZwpTextInputV3>,
+    /// Shared by every egui surface; created with the first one.
+    pub gpu: std::sync::OnceLock<Arc<crate::wayland::Gpu>>,
 
     cursor_shape_manager: CursorShapeManager,
     last_pointer_enter_serial: Option<u32>,
     last_pointer: Option<WlPointer>,
     pointer_shape_devices: HashMap<ObjectId, WpCursorShapeDeviceV1>,
     keyboard_focused_surface: Option<ObjectId>,
+    data_device_manager: Option<DataDeviceManagerState>,
+    data_device: Option<DataDevice>,
+    dnd_surface: Option<WlSurface>,
     dispatcher: Option<InternalDispatcherThread>,
     dispatch_fn: Arc<dyn Fn(DispatchToken) + Send + Sync + 'static>,
 }
@@ -206,6 +234,8 @@ impl Application {
         // available");
 
         let clipboard = unsafe { Clipboard::new(conn.display().id().as_ptr() as *mut _) };
+        // Optional: without it, files can't be dropped on the windows.
+        let data_device_manager = DataDeviceManagerState::bind(&globals, &qh).ok();
 
         Self {
             wayland_events: Arc::new(Mutex::new(Vec::new())),
@@ -224,11 +254,15 @@ impl Application {
             viewporter,
             text_input_manager: None,
             text_input: None,
+            gpu: std::sync::OnceLock::new(),
             cursor_shape_manager,
             last_pointer_enter_serial: None,
             last_pointer: None,
             pointer_shape_devices: HashMap::new(),
             keyboard_focused_surface: None,
+            data_device_manager,
+            data_device: None,
+            dnd_surface: None,
             dispatcher: None,
             dispatch_fn: Arc::new(dispatch_fn),
         }
@@ -751,6 +785,11 @@ impl SeatHandler for Application {
         if capability == Capability::Pointer {
             let _ = self.seat_state.get_pointer(&qh, &seat);
             trace!("[MAIN] Creating themed pointer");
+            if self.data_device.is_none()
+                && let Some(manager) = &self.data_device_manager
+            {
+                self.data_device = Some(manager.get_data_device(qh, &seat));
+            }
         }
     }
 
@@ -899,6 +938,131 @@ impl Dispatch2<WpViewporter, Application> for () {
         _: &QueueHandle<Application>,
     ) {
     }
+}
+
+// ----------------------------------------------------------------
+// Drag and drop of files onto our surfaces
+// ----------------------------------------------------------------
+
+impl Application {
+    fn drag_offer(&self) -> Option<DragOffer> {
+        self.data_device.as_ref()?.data().drag_offer()
+    }
+}
+
+impl DataDeviceHandler for Application {
+    fn enter(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _data_device: &WlDataDevice,
+        x: f64,
+        y: f64,
+        surface: &WlSurface,
+    ) {
+        let Some(offer) = self.drag_offer() else {
+            return; // A drag from inside this app.
+        };
+        let has_files = offer.with_mime_types(|types| types.iter().any(|t| t == URI_LIST));
+        if has_files {
+            offer.accept_mime_type(offer.serial, Some(URI_LIST.to_owned()));
+            offer.set_actions(DndAction::Copy, DndAction::Copy);
+            self.dnd_surface = Some(surface.clone());
+            self.push_wayland_event(WaylandEvent::DndEnter(surface.clone(), x, y));
+        } else {
+            offer.accept_mime_type(offer.serial, None);
+            offer.set_actions(DndAction::empty(), DndAction::empty());
+        }
+    }
+
+    fn leave(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _data_device: &WlDataDevice) {
+        if let Some(surface) = self.dnd_surface.take() {
+            self.push_wayland_event(WaylandEvent::DndLeave(surface));
+        }
+    }
+
+    fn motion(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _data_device: &WlDataDevice,
+        x: f64,
+        y: f64,
+    ) {
+        if let Some(surface) = &self.dnd_surface {
+            self.push_wayland_event(WaylandEvent::DndMotion(surface.clone(), x, y));
+        }
+    }
+
+    fn selection(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>, _data_device: &WlDataDevice) {
+        // The clipboard is handled by smithay-clipboard.
+    }
+
+    fn drop_performed(&mut self, conn: &Connection, _qh: &QueueHandle<Self>, _data_device: &WlDataDevice) {
+        let Some(surface) = self.dnd_surface.take() else { return };
+        let Some(offer) = self.drag_offer() else { return };
+        self.push_wayland_event(WaylandEvent::DndLeave(surface.clone()));
+        let pipe = match offer.receive(URI_LIST.to_owned()) {
+            Ok(pipe) => pipe,
+            Err(e) => {
+                log::warn!("[DND] Could not receive the dropped files: {e}");
+                offer.destroy();
+                return;
+            }
+        };
+        // The source only starts writing once it gets our request.
+        let _ = conn.flush();
+        let emitter = self.get_event_emitter();
+        let conn = conn.clone();
+        // Read off the main thread: the source may take a moment.
+        std::thread::spawn(move || {
+            use std::io::Read;
+            let mut pipe = pipe;
+            let mut uri_list = String::new();
+            if let Err(e) = pipe.read_to_string(&mut uri_list) {
+                log::warn!("[DND] Reading the dropped files failed: {e}");
+            }
+            if offer.selected_action == DndAction::Copy {
+                offer.finish();
+            }
+            offer.destroy();
+            let _ = conn.flush();
+            if !uri_list.is_empty() {
+                emitter.emit_events(vec![WaylandEvent::DndDrop(surface, uri_list)]);
+            }
+        });
+    }
+}
+
+impl DataOfferHandler for Application {
+    fn source_actions(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        offer: &mut DragOffer,
+        _actions: DndAction,
+    ) {
+        offer.set_actions(DndAction::Copy, DndAction::Copy);
+    }
+
+    fn selected_action(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _offer: &mut DragOffer,
+        _actions: DndAction,
+    ) {
+    }
+}
+
+/// Required by the data device dispatch; this app never offers data.
+impl DataSourceHandler for Application {
+    fn accept_mime(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataSource, _: Option<String>) {}
+    fn send_request(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataSource, _: String, _: WritePipe) {}
+    fn cancelled(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataSource) {}
+    fn dnd_dropped(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataSource) {}
+    fn dnd_finished(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataSource) {}
+    fn action(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataSource, _: DndAction) {}
 }
 
 delegate_registry!(Application);

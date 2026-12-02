@@ -1,0 +1,684 @@
+//! The block editor: text blocks (live-styled markdown) and image blocks,
+//! with the cursor moving between them as if they were one document.
+
+use crate::clipboard;
+use crate::clipboard::ImagePaste;
+use crate::doc::Block;
+use crate::doc::Doc;
+use crate::images::Entry;
+use crate::images::ImageCache;
+use crate::markdown;
+use crate::store::Store;
+use crate::store::title_of;
+use crate::theme::Colors;
+use egui::Event;
+use egui::Galley;
+use egui::Id;
+use egui::Key;
+use egui::Modifiers;
+use egui::text::CCursor;
+use egui::text::CCursorRange;
+use egui::widgets::text_edit::TextEditState;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+/// Tallest an image is shown in a note, in points.
+const MAX_IMAGE_HEIGHT: f32 = 520.0;
+
+#[derive(Default)]
+pub struct EditorOutput {
+    pub changed: bool,
+    pub error: Option<String>,
+}
+
+/// Where the cursor goes on the next frame: a text block and a character
+/// (`usize::MAX` = the end).
+#[derive(Clone, Copy)]
+struct FocusRequest {
+    uid: u64,
+    at: usize,
+}
+
+pub struct Editor {
+    pub doc: Doc,
+    note_id: String,
+    selected_image: Option<u64>,
+    focus_request: Option<FocusRequest>,
+    /// The text block with the cursor, and the cursor, as of last frame.
+    focused_text: Option<(u64, CCursorRange)>,
+    /// Where each block was drawn last frame: to know which row the cursor
+    /// is on before egui moves it, and where a dragged file would land.
+    layouts: HashMap<u64, BlockLayout>,
+    images: ImageCache,
+}
+
+enum BlockLayout {
+    Text { galley: Arc<Galley>, pos: egui::Pos2 },
+    Image { rect: egui::Rect },
+}
+
+enum Action {
+    RemoveImage(usize),
+    CopyImage(std::path::PathBuf),
+    OpenImage(std::path::PathBuf),
+    FocusEnd,
+}
+
+impl Editor {
+    pub fn new(note_id: &str, markdown: &str) -> Self {
+        let doc = Doc::parse(markdown);
+        let first = doc.blocks.first().map(Block::uid);
+        Self {
+            doc,
+            note_id: note_id.to_owned(),
+            selected_image: None,
+            focus_request: first.map(|uid| FocusRequest { uid, at: usize::MAX }),
+            focused_text: None,
+            layouts: HashMap::new(),
+            images: ImageCache::default(),
+        }
+    }
+
+    pub fn note_id(&self) -> &str {
+        &self.note_id
+    }
+
+    pub fn title(&self) -> String {
+        match self.doc.blocks.first() {
+            Some(Block::Text { text, .. }) if !text.trim().is_empty() => title_of(text),
+            _ => title_of(""),
+        }
+    }
+
+    fn text_id(&self, uid: u64) -> Id {
+        Id::unique(("stickynotes-text", &self.note_id, uid))
+    }
+
+    pub fn ui(&mut self, ui: &mut egui::Ui, store: &Store, colors: &Colors) -> EditorOutput {
+        let mut out = EditorOutput::default();
+        let ctx = ui.ctx().clone();
+
+        // A focused block may have been removed or the window lost focus.
+        if let Some((uid, _)) = self.focused_text
+            && !ctx.memory(|m| m.has_focus(self.text_id(uid)))
+        {
+            self.focused_text = None;
+        }
+
+        self.handle_paste(&ctx, store, &mut out);
+        self.handle_drop(&ctx, store, &mut out);
+        self.handle_image_keys(&ctx, store, &mut out);
+        self.handle_text_keys(&ctx);
+
+        let md_style = markdown::MdStyle {
+            size: 15.0,
+            text: colors.text,
+            weak: colors.text_weak,
+            marker: colors.outline_strong,
+            accent: colors.accent,
+            code_bg: colors.base,
+        };
+        let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap_width: f32| {
+            let mut job = markdown::layout_job(buf.as_str(), &md_style);
+            job.wrap.max_width = wrap_width;
+            ui.fonts_mut(|f| f.layout_job(job))
+        };
+
+        let empty_doc = self.doc.blocks.len() == 1
+            && matches!(&self.doc.blocks[0], Block::Text { text, .. } if text.is_empty());
+        let mut action = None;
+        ui.spacing_mut().item_spacing.y = 6.0;
+
+        for index in 0..self.doc.blocks.len() {
+            let uid = self.doc.blocks[index].uid();
+            let id = self.text_id(uid);
+            match &mut self.doc.blocks[index] {
+                Block::Text { text, .. } => {
+                    let requested = self.focus_request.filter(|r| r.uid == uid);
+                    if let Some(request) = requested {
+                        let mut state = TextEditState::load(&ctx, id).unwrap_or_default();
+                        let at = request.at.min(text.chars().count());
+                        state.cursor.set_char_range(Some(CCursorRange::one(CCursor::new(at))));
+                        state.store(&ctx, id);
+                        ctx.memory_mut(|m| m.request_focus(id));
+                        self.focus_request = None;
+                    }
+                    let mut edit = egui::TextEdit::multiline(text)
+                        .id(id)
+                        .frame(egui::Frame::NONE)
+                        .desired_width(f32::INFINITY)
+                        .desired_rows(1)
+                        .lock_focus(true)
+                        .layouter(&mut layouter);
+                    if empty_doc {
+                        edit = edit.hint_text(
+                            "Escribe aquí… La primera línea es el título.\n\
+                             Pega imágenes con Ctrl+V.",
+                        );
+                    }
+                    let shown = edit.show(ui);
+                    if requested.is_some() {
+                        shown.response.scroll_to_me(None);
+                    }
+                    if shown.response.changed() {
+                        out.changed = true;
+                    }
+                    if shown.response.has_focus() {
+                        self.selected_image = None;
+                        if let Some(range) = shown.cursor_range {
+                            self.focused_text = Some((uid, range));
+                        }
+                    }
+                    self.layouts.insert(
+                        uid,
+                        BlockLayout::Text {
+                            galley: shown.galley,
+                            pos: shown.galley_pos,
+                        },
+                    );
+                }
+                Block::Image { path, alt, .. } => {
+                    let file = store.resolve(path);
+                    let selected = self.selected_image == Some(uid);
+                    let response = image_block(ui, &mut self.images, &file, path, alt, selected, colors);
+                    self.layouts.insert(uid, BlockLayout::Image { rect: response.rect });
+                    if response.clicked() {
+                        self.select_image(&ctx, uid);
+                    }
+                    response.context_menu(|ui| {
+                        if ui.button("Copiar imagen").clicked() {
+                            action = Some(Action::CopyImage(file.clone()));
+                        }
+                        if ui.button("Abrir con la app predeterminada").clicked() {
+                            action = Some(Action::OpenImage(file.clone()));
+                        }
+                        ui.separator();
+                        if ui.button("Quitar de la nota").clicked() {
+                            action = Some(Action::RemoveImage(index));
+                        }
+                    });
+                }
+            }
+        }
+
+        self.paint_drop_target(ui, colors);
+
+        // Clicking below the last block puts the cursor at the end.
+        let rest = ui.available_size_before_wrap();
+        if rest.y > 0.0 {
+            let (_, response) = ui.allocate_exact_size(
+                egui::vec2(rest.x.max(1.0), rest.y.max(40.0)),
+                egui::Sense::click(),
+            );
+            if response.clicked() {
+                action = Some(Action::FocusEnd);
+            }
+        }
+
+        match action {
+            Some(Action::RemoveImage(index)) => {
+                self.remove_image(index);
+                out.changed = true;
+            }
+            Some(Action::CopyImage(file)) => {
+                if let Err(e) = clipboard::copy_image(&file) {
+                    out.error = Some(format!("No se pudo copiar la imagen: {e}"));
+                }
+            }
+            Some(Action::OpenImage(file)) => {
+                if let Err(e) = clipboard::open_externally(&file) {
+                    out.error = Some(format!("No se pudo abrir la imagen: {e}"));
+                }
+            }
+            Some(Action::FocusEnd) => {
+                if let Some(Block::Text { uid, .. }) = self.doc.blocks.last() {
+                    self.focus_request = Some(FocusRequest { uid: *uid, at: usize::MAX });
+                    self.selected_image = None;
+                    ctx.request_repaint();
+                }
+            }
+            None => {}
+        }
+        if self.focus_request.is_some() {
+            ctx.request_repaint();
+        }
+        self.layouts.retain(|uid, _| self.doc.index_of(*uid).is_some());
+        out
+    }
+
+    fn select_image(&mut self, ctx: &egui::Context, uid: u64) {
+        self.selected_image = Some(uid);
+        self.focused_text = None;
+        ctx.memory_mut(|m| {
+            if let Some(focused) = m.focused() {
+                m.surrender_focus(focused);
+            }
+        });
+    }
+
+    fn focus(&mut self, uid: u64, at: usize) {
+        self.selected_image = None;
+        self.focus_request = Some(FocusRequest { uid, at });
+    }
+
+    fn remove_image(&mut self, index: usize) {
+        if let Some((uid, at)) = self.doc.remove_image(index) {
+            self.focus(uid, at);
+        }
+    }
+
+    /// Ctrl+V with an image (or image files) in the clipboard inserts it at
+    /// the cursor instead of pasting text.
+    fn handle_paste(&mut self, ctx: &egui::Context, store: &Store, out: &mut EditorOutput) {
+        let pasted = ctx.input(|i| i.events.iter().any(|e| matches!(e, Event::Paste(_))));
+        if !pasted {
+            return;
+        }
+        let Some(paste) = clipboard::image_paste() else {
+            return;
+        };
+        ctx.input_mut(|i| i.events.retain(|e| !matches!(e, Event::Paste(_))));
+
+        let mut images = Vec::new();
+        let result: std::io::Result<()> = (|| {
+            match paste {
+                ImagePaste::Data(mime) => {
+                    let bytes = clipboard::read(&mime)?;
+                    let stem = chrono::Local::now().format("pegado-%Y%m%d-%H%M%S").to_string();
+                    let ext = clipboard::extension_for(&mime);
+                    images.push((String::new(), store.add_attachment(&self.note_id, &stem, ext, &bytes)?));
+                }
+                ImagePaste::Files(files) => {
+                    for file in files {
+                        images.push((String::new(), store.import_attachment(&self.note_id, &file)?));
+                    }
+                }
+            }
+            Ok(())
+        })();
+        if let Err(e) = result {
+            out.error = Some(format!("No se pudo pegar la imagen: {e}"));
+        }
+        if images.is_empty() {
+            return;
+        }
+
+        let (index, at) = self.insertion_point();
+        let after = self.doc.insert_images(index, at, images);
+        self.focus(after, 0);
+        out.changed = true;
+    }
+
+    /// Image files dropped on the window go where they were dropped.
+    fn handle_drop(&mut self, ctx: &egui::Context, store: &Store, out: &mut EditorOutput) {
+        let Some(uri_list) = crate::wayland::take_dropped_uri_list(ctx) else {
+            return;
+        };
+        let files = clipboard::image_files_in_uri_list(&uri_list);
+        if files.is_empty() {
+            out.error = Some("Solo se pueden soltar imágenes (png, jpg, webp, gif o bmp).".to_owned());
+            return;
+        }
+        let mut images = Vec::new();
+        for file in files {
+            match store.import_attachment(&self.note_id, &file) {
+                Ok(path) => images.push((String::new(), path)),
+                Err(e) => out.error = Some(format!("No se pudo agregar {}: {e}", file.display())),
+            }
+        }
+        if images.is_empty() {
+            return;
+        }
+        let pointer = ctx.input(|i| i.pointer.latest_pos());
+        let (index, at) = pointer.map_or_else(|| self.insertion_point(), |p| self.drop_point(p));
+        let after = self.doc.insert_images(index, at, images);
+        self.focus(after, 0);
+        out.changed = true;
+    }
+
+    /// The text block and character under `pointer`, for a drop.
+    fn drop_point(&self, pointer: egui::Pos2) -> (usize, usize) {
+        for (index, block) in self.doc.blocks.iter().enumerate() {
+            match self.layouts.get(&block.uid()) {
+                Some(BlockLayout::Text { galley, pos }) => {
+                    let bottom = pos.y + galley.size().y;
+                    if pointer.y <= bottom + 3.0 {
+                        let cursor = galley.cursor_from_pos(pointer - *pos);
+                        return (index, cursor.index.0);
+                    }
+                }
+                Some(BlockLayout::Image { rect }) => {
+                    if pointer.y < rect.center().y {
+                        return (index - 1, usize::MAX);
+                    }
+                    if pointer.y <= rect.max.y {
+                        return (index + 1, 0);
+                    }
+                }
+                None => {}
+            }
+        }
+        self.insertion_point()
+    }
+
+    /// While files are dragged over the window: an outline and a caret where
+    /// they would land.
+    fn paint_drop_target(&self, ui: &egui::Ui, colors: &Colors) {
+        let hovering = ui.ctx().input(|i| !i.raw.hovered_files.is_empty());
+        if !hovering {
+            return;
+        }
+        let painter = ui.ctx().layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            Id::unique("stickynotes-drop-target"),
+        ));
+        let area = ui.clip_rect().shrink(4.0);
+        painter.rect_stroke(area, 10, egui::Stroke::new(2.0, colors.accent), egui::StrokeKind::Inside);
+        painter.text(
+            area.center_top() + egui::vec2(0.0, 16.0),
+            egui::Align2::CENTER_TOP,
+            "Suelta para agregar las imágenes aquí",
+            egui::FontId::proportional(13.0),
+            colors.accent,
+        );
+        let Some(pointer) = ui.ctx().input(|i| i.pointer.latest_pos()) else {
+            return;
+        };
+        let (index, at) = self.drop_point(pointer);
+        if let Some(BlockLayout::Text { galley, pos }) =
+            self.doc.blocks.get(index).and_then(|b| self.layouts.get(&b.uid()))
+        {
+            let at = at.min(galley.text().chars().count());
+            let caret = galley.pos_from_cursor(CCursor::new(at)).translate(pos.to_vec2());
+            painter.line_segment(
+                [caret.center_top(), caret.center_bottom()],
+                egui::Stroke::new(2.5, colors.accent),
+            );
+        }
+    }
+
+    /// The text block and character where pasted content goes.
+    fn insertion_point(&self) -> (usize, usize) {
+        if let Some((uid, range)) = self.focused_text
+            && let Some(index) = self.doc.index_of(uid)
+        {
+            return (index, range.primary.index.0);
+        }
+        if let Some(index) = self.selected_image.and_then(|uid| self.doc.index_of(uid)) {
+            return (index + 1, 0);
+        }
+        let last = self.doc.blocks.len() - 1;
+        let len = match &self.doc.blocks[last] {
+            Block::Text { text, .. } => text.chars().count(),
+            Block::Image { .. } => 0,
+        };
+        (last, len)
+    }
+
+    /// Keys while an image is selected.
+    fn handle_image_keys(&mut self, ctx: &egui::Context, store: &Store, out: &mut EditorOutput) {
+        let Some(uid) = self.selected_image else { return };
+        let Some(index) = self.doc.index_of(uid) else {
+            self.selected_image = None;
+            return;
+        };
+        let pressed = |key| ctx.input_mut(|i| i.consume_key(Modifiers::NONE, key));
+        if pressed(Key::Delete) || pressed(Key::Backspace) {
+            self.remove_image(index);
+            out.changed = true;
+        } else if pressed(Key::ArrowUp) || pressed(Key::ArrowLeft) {
+            self.focus(self.doc.blocks[index - 1].uid(), usize::MAX);
+        } else if pressed(Key::ArrowDown) || pressed(Key::ArrowRight) || pressed(Key::Enter) {
+            self.focus(self.doc.blocks[index + 1].uid(), 0);
+        } else if pressed(Key::Escape) {
+            self.selected_image = None;
+        } else if ctx.input(|i| i.events.iter().any(|e| matches!(e, Event::Copy)))
+            && let Block::Image { path, .. } = &self.doc.blocks[index]
+        {
+            ctx.input_mut(|i| i.events.retain(|e| !matches!(e, Event::Copy)));
+            if let Err(e) = clipboard::copy_image(&store.resolve(path)) {
+                out.error = Some(format!("No se pudo copiar la imagen: {e}"));
+            }
+        }
+    }
+
+    /// Arrow keys, Backspace and Delete at the edges of a text block move to
+    /// the image next to it.
+    fn handle_text_keys(&mut self, ctx: &egui::Context) {
+        let Some((uid, range)) = self.focused_text else { return };
+        let Some(index) = self.doc.index_of(uid) else { return };
+        let Some(BlockLayout::Text { galley, .. }) = self.layouts.get(&uid) else {
+            return;
+        };
+        let cursor = range.primary;
+        let collapsed = range.primary.index == range.secondary.index;
+        let row = galley.layout_from_cursor(cursor).row;
+        let last_row = galley.rows.len().saturating_sub(1);
+        let at_start = collapsed && cursor.index.0 == 0;
+        let at_end = collapsed && cursor.index.0 >= galley.text().chars().count();
+        let prev_image = index
+            .checked_sub(1)
+            .and_then(|i| self.doc.blocks.get(i))
+            .filter(|b| matches!(b, Block::Image { .. }))
+            .map(Block::uid);
+        let next_image = self
+            .doc
+            .blocks
+            .get(index + 1)
+            .filter(|b| matches!(b, Block::Image { .. }))
+            .map(Block::uid);
+
+        let consume = |key| ctx.input_mut(|i| i.consume_key(Modifiers::NONE, key));
+        let target = if let Some(image) = prev_image
+            && ((row == 0 && consume(Key::ArrowUp)) || (at_start && consume(Key::Backspace)))
+        {
+            Some(image)
+        } else if let Some(image) = next_image
+            && ((row == last_row && consume(Key::ArrowDown)) || (at_end && consume(Key::Delete)))
+        {
+            Some(image)
+        } else {
+            None
+        };
+        if let Some(image) = target {
+            self.select_image(ctx, image);
+        }
+    }
+}
+
+/// One image in the note. Returns its response (click to select, right
+/// click for the menu).
+fn image_block(
+    ui: &mut egui::Ui,
+    cache: &mut ImageCache,
+    file: &std::path::Path,
+    path_in_note: &str,
+    alt: &str,
+    selected: bool,
+    colors: &Colors,
+) -> egui::Response {
+    let response = match cache.get(ui.ctx(), file) {
+        Entry::Ready(texture) => {
+            let size = texture.resolution_vec2();
+            let scale = (ui.available_width() / size.x).min(MAX_IMAGE_HEIGHT / size.y).min(1.0);
+            let image = egui::Image::new((texture.id(), size * scale))
+                .corner_radius(8)
+                .sense(egui::Sense::click());
+            let response = ui.add(image);
+            if !alt.is_empty() {
+                response.clone().on_hover_text(alt)
+            } else {
+                response
+            }
+        }
+        Entry::Loading => {
+            let (rect, response) =
+                ui.allocate_exact_size(egui::vec2(ui.available_width().min(320.0), 120.0), egui::Sense::click());
+            ui.painter().rect_filled(rect, 8, colors.card);
+            egui::Spinner::new().paint_at(ui, egui::Rect::from_center_size(rect.center(), egui::vec2(20.0, 20.0)));
+            response
+        }
+        Entry::Failed(error) => {
+            let text = format!("No se pudo cargar {path_in_note}\n{error}");
+            egui::Frame::new()
+                .fill(colors.card)
+                .stroke(egui::Stroke::new(1.0, colors.danger))
+                .corner_radius(8)
+                .inner_margin(10)
+                .show(ui, |ui| ui.colored_label(colors.danger, text))
+                .response
+                .interact(egui::Sense::click())
+        }
+    };
+    if selected {
+        ui.painter().rect_stroke(
+            response.rect.expand(3.0),
+            10,
+            egui::Stroke::new(2.0, colors.accent),
+            egui::StrokeKind::Outside,
+        );
+    }
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme::Palette;
+
+    struct Harness {
+        ctx: egui::Context,
+        store: Store,
+        dir: std::path::PathBuf,
+        editor: Editor,
+    }
+
+    impl Harness {
+        fn new(name: &str, markdown: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("stickynotes-editor-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let ctx = egui::Context::default();
+            ctx.set_fonts(crate::fonts::definitions());
+            let mut harness = Self {
+                ctx,
+                store: Store::at(dir.clone()).unwrap(),
+                dir,
+                editor: Editor::new("nota", markdown),
+            };
+            // Fonts apply on the next frame; the first frames also place the
+            // cursor at the end of the first block.
+            harness.frame(vec![]);
+            harness.frame(vec![]);
+            harness
+        }
+
+        fn frame(&mut self, events: Vec<Event>) -> EditorOutput {
+            let colors = Colors::from(&Palette::default());
+            let input = egui::RawInput {
+                events,
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
+                ..Default::default()
+            };
+            let mut out = EditorOutput::default();
+            let (editor, store) = (&mut self.editor, &self.store);
+            let mut full_output = self.ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let o = editor.ui(ui, store, &colors);
+                    out.changed |= o.changed;
+                    if o.error.is_some() {
+                        out.error = o.error;
+                    }
+                });
+            });
+            full_output.textures_delta.clear(); // nothing renders in tests
+            out
+        }
+
+        fn key(&mut self, key: Key) -> EditorOutput {
+            let press = |pressed| Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            };
+            let out = self.frame(vec![press(true), press(false)]);
+            self.frame(vec![]); // apply focus requests
+            out
+        }
+
+        fn markdown(&self) -> String {
+            self.editor.doc.to_markdown()
+        }
+    }
+
+    impl Drop for Harness {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn typing_goes_to_the_end_of_the_first_block() {
+        let mut h = Harness::new("typing", "hola");
+        let out = h.frame(vec![Event::Text(" mundo".into())]);
+        assert!(out.changed);
+        assert_eq!(h.markdown(), "hola mundo");
+    }
+
+    #[test]
+    fn arrow_down_selects_the_image_and_backspace_removes_it() {
+        let mut h = Harness::new("arrows", "arriba\n![](x.png)\nabajo");
+        h.key(Key::ArrowDown);
+        let image_uid = h.editor.doc.blocks[1].uid();
+        assert_eq!(h.editor.selected_image, Some(image_uid), "down from the last row selects the image");
+
+        let out = h.key(Key::Backspace);
+        assert!(out.changed);
+        assert_eq!(h.markdown(), "arriba\nabajo");
+
+        // The cursor is back in the joined text, where the image was.
+        h.frame(vec![Event::Text("!".into())]);
+        assert_eq!(h.markdown(), "arriba!\nabajo");
+    }
+
+    #[test]
+    fn backspace_at_the_start_of_text_selects_the_image_before() {
+        let mut h = Harness::new("backspace", "![](x.png)\ntexto");
+        // Put the cursor at the start of "texto".
+        let text_uid = h.editor.doc.blocks[2].uid();
+        h.editor.focus(text_uid, 0);
+        h.frame(vec![]);
+        h.key(Key::Backspace);
+        assert_eq!(h.editor.selected_image, Some(h.editor.doc.blocks[1].uid()));
+        assert_eq!(h.markdown(), "![](x.png)\ntexto", "first Backspace only selects");
+        h.key(Key::Escape);
+        assert_eq!(h.editor.selected_image, None);
+    }
+
+    #[test]
+    fn dropped_image_files_are_copied_and_inserted() {
+        let mut h = Harness::new("drop", "antes");
+        let source = h.dir.join("captura de pantalla.png");
+        image::RgbaImage::from_pixel(4, 3, image::Rgba([200, 30, 60, 255])).save(&source).unwrap();
+        let uri = format!("file://{}\r\n", source.display().to_string().replace(' ', "%20"));
+        h.ctx.data_mut(|d| d.insert_temp(Id::unique("wayland-dropped-uri-list"), uri));
+        let out = h.frame(vec![]);
+        assert!(out.changed, "error: {:?}", out.error);
+        assert_eq!(h.markdown(), "antes\n![](attachments/nota/captura-de-pantalla.png)");
+        assert!(h.store.resolve("attachments/nota/captura-de-pantalla.png").is_file());
+    }
+
+    #[test]
+    fn dropping_other_files_is_refused() {
+        let mut h = Harness::new("drop-text", "antes");
+        let source = h.dir.join("notas.txt");
+        std::fs::write(&source, "x").unwrap();
+        let uri = format!("file://{}\n", source.display());
+        h.ctx.data_mut(|d| d.insert_temp(Id::unique("wayland-dropped-uri-list"), uri));
+        let out = h.frame(vec![]);
+        assert!(!out.changed);
+        assert!(out.error.is_some());
+        assert_eq!(h.markdown(), "antes");
+    }
+}
