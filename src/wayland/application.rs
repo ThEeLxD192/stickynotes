@@ -31,6 +31,10 @@ use smithay_client_toolkit::seat::pointer::PointerEvent;
 use smithay_client_toolkit::seat::pointer::PointerEventKind;
 use smithay_client_toolkit::seat::pointer::PointerHandler;
 use smithay_client_toolkit::seat::pointer::cursor_shape::CursorShapeManager;
+use smithay_client_toolkit::seat::relative_pointer::RelativeMotionEvent;
+use smithay_client_toolkit::seat::relative_pointer::RelativePointerHandler;
+use smithay_client_toolkit::seat::relative_pointer::RelativePointerState;
+use wayland_protocols::wp::relative_pointer::zv1::client::zwp_relative_pointer_v1::ZwpRelativePointerV1;
 use smithay_client_toolkit::shell::WaylandSurface;
 use smithay_client_toolkit::shell::wlr_layer::LayerShell;
 use smithay_client_toolkit::shell::wlr_layer::LayerShellHandler;
@@ -127,6 +131,9 @@ pub enum WaylandEvent {
     DndLeave(WlSurface),
     /// Files dropped on the surface, as a `text/uri-list`.
     DndDrop(WlSurface, String),
+    /// Pointer motion, in logical pixels, independent of where the surfaces
+    /// are (it keeps working while a surface moves under the pointer).
+    RelativeMotion(f64, f64),
     /// Text for a paste requested with [`Application::request_paste`]
     /// (empty when the clipboard holds no text).
     PasteText(WlSurface, String),
@@ -208,6 +215,8 @@ pub struct Application {
     data_device_manager: Option<DataDeviceManagerState>,
     data_device: Option<DataDevice>,
     dnd_surface: Option<WlSurface>,
+    relative_pointer_state: RelativePointerState,
+    relative_pointer: Option<ZwpRelativePointerV1>,
     /// The text we put in the clipboard, while we still own it.
     selection: Option<(CopyPasteSource, String)>,
     /// Serial of the latest key or button press: setting the clipboard needs it.
@@ -247,6 +256,8 @@ impl Application {
         // compositor delivers a drag to only one data device per client.
         // Optional: without it there is no clipboard nor dropping files.
         let data_device_manager = DataDeviceManagerState::bind(&globals, &qh).ok();
+        // Optional: without it, moving a layer surface by dragging is jumpy.
+        let relative_pointer_state = RelativePointerState::bind(&globals, &qh);
 
         Self {
             wayland_events: Arc::new(Mutex::new(Vec::new())),
@@ -273,6 +284,8 @@ impl Application {
             data_device_manager,
             data_device: None,
             dnd_surface: None,
+            relative_pointer_state,
+            relative_pointer: None,
             selection: None,
             last_input_serial: 0,
             dispatcher: None,
@@ -797,8 +810,13 @@ impl SeatHandler for Application {
             }
         }
         if capability == Capability::Pointer {
-            let _ = self.seat_state.get_pointer(&qh, &seat);
+            let pointer = self.seat_state.get_pointer(&qh, &seat);
             trace!("[MAIN] Creating themed pointer");
+            if self.relative_pointer.is_none()
+                && let Ok(pointer) = &pointer
+            {
+                self.relative_pointer = self.relative_pointer_state.get_relative_pointer(pointer, qh).ok();
+            }
             if self.data_device.is_none()
                 && let Some(manager) = &self.data_device_manager
             {
@@ -1072,6 +1090,19 @@ impl DataOfferHandler for Application {
         _offer: &mut DragOffer,
         _actions: DndAction,
     ) {
+    }
+}
+
+impl RelativePointerHandler for Application {
+    fn relative_pointer_motion(
+        &mut self,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+        _relative_pointer: &ZwpRelativePointerV1,
+        _pointer: &WlPointer,
+        event: RelativeMotionEvent,
+    ) {
+        self.push_wayland_event(WaylandEvent::RelativeMotion(event.delta.0, event.delta.1));
     }
 }
 

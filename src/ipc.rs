@@ -19,6 +19,12 @@ pub enum Command {
     New,
     /// Open the note with this id.
     Open(String),
+    /// Close the panel if it is open (a fresh start just shows it).
+    Toggle,
+    /// Show the notes pinned to the desktop, without the panel (at login).
+    Desktop,
+    /// Close the panel and the desktop notes, and exit.
+    Quit,
 }
 
 impl Command {
@@ -27,6 +33,9 @@ impl Command {
             Command::Show => "show".to_owned(),
             Command::New => "new".to_owned(),
             Command::Open(id) => format!("open {id}"),
+            Command::Toggle => "toggle".to_owned(),
+            Command::Desktop => "desktop".to_owned(),
+            Command::Quit => "quit".to_owned(),
         }
     }
 
@@ -36,12 +45,19 @@ impl Command {
             Some(("open", id)) if !id.trim().is_empty() => Some(Command::Open(id.trim().to_owned())),
             None if line == "show" => Some(Command::Show),
             None if line == "new" => Some(Command::New),
+            None if line == "toggle" => Some(Command::Toggle),
+            None if line == "desktop" => Some(Command::Desktop),
+            None if line == "quit" => Some(Command::Quit),
             _ => None,
         }
     }
 }
 
 fn socket_path() -> PathBuf {
+    // For tests next to a running instance.
+    if let Some(path) = std::env::var_os("STICKYNOTES_SOCKET") {
+        return PathBuf::from(path);
+    }
     match std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|p| p.is_absolute()) {
         Some(dir) => dir.join("stickynotes.sock"),
         None => {
@@ -112,7 +128,14 @@ mod tests {
 
     #[test]
     fn commands_round_trip() {
-        for command in [Command::Show, Command::New, Command::Open("2026-12-01_21-40-05".into())] {
+        for command in [
+            Command::Show,
+            Command::New,
+            Command::Toggle,
+            Command::Desktop,
+            Command::Quit,
+            Command::Open("2026-12-01_21-40-05".into()),
+        ] {
             assert_eq!(Command::parse(&command.to_line()), Some(command));
         }
         assert_eq!(Command::parse("open "), None);

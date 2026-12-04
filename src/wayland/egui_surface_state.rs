@@ -96,6 +96,16 @@ impl<T: Into<Kind> + Clone> EguiSurfaceState<T> {
         &self.t
     }
 
+    /// The egui context drawing this surface.
+    pub fn context(&self) -> &Context {
+        &self.egui_context
+    }
+
+    /// Whether `surface` is the one this state draws.
+    pub fn is_surface(&self, surface: &WlSurface) -> bool {
+        surface.id() == self.wl_surface().id()
+    }
+
     fn wl_surface(&self) -> &WlSurface {
         self.kind.get_wl_surface()
     }
@@ -116,6 +126,7 @@ impl<T: Into<Kind> + Clone> EguiSurfaceState<T> {
         window_state: Option<WindowState>,
     ) {
         let was_suspended = self.suspended;
+        log::trace!("configure {:?}: {width}x{height}", self.wl_surface().id());
         self.resize_viewport(app, width, height);
         self.width = width.max(1);
         self.height = height.max(1);

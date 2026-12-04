@@ -5,6 +5,12 @@ use crate::clipboard;
 use crate::clipboard::ImagePaste;
 use crate::doc::Block;
 use crate::doc::Doc;
+use crate::format;
+use crate::format::BarAction;
+use crate::format::Format;
+use crate::history::Caret;
+use crate::history::History;
+use crate::history::Snapshot;
 use crate::images::Entry;
 use crate::images::ImageCache;
 use crate::markdown;
@@ -32,11 +38,12 @@ pub struct EditorOutput {
 }
 
 /// Where the cursor goes on the next frame: a text block and a character
-/// (`usize::MAX` = the end).
+/// (`usize::MAX` = the end), maybe selecting from `anchor`.
 #[derive(Clone, Copy)]
 struct FocusRequest {
     uid: u64,
     at: usize,
+    anchor: Option<usize>,
 }
 
 pub struct Editor {
@@ -52,6 +59,14 @@ pub struct Editor {
     images: ImageCache,
     /// The image being moved with the mouse.
     dragging_image: Option<u64>,
+    history: History,
+    /// Where the text cursor was last, even after the text lost focus (to
+    /// a button of the format bar): formatting applies there.
+    caret: Option<Caret>,
+    /// Asked from outside (the format bar) for the next frame.
+    pending: Vec<BarAction>,
+    /// Replaced from outside (the file changed on disk).
+    replaced: bool,
 }
 
 enum BlockLayout {
@@ -73,21 +88,77 @@ impl Editor {
     pub fn new(note_id: &str, markdown: &str) -> Self {
         let doc = Doc::parse(markdown);
         let first = doc.blocks.first().map(Block::uid);
+        let history = History::new(Snapshot { blocks: doc.blocks.clone(), caret: None, selected_image: None });
         Self {
             doc,
             note_id: note_id.to_owned(),
             selected_image: None,
-            focus_request: first.map(|uid| FocusRequest { uid, at: usize::MAX }),
+            focus_request: first.map(|uid| FocusRequest { uid, at: usize::MAX, anchor: None }),
             focused_text: None,
             layouts: HashMap::new(),
             images: ImageCache::default(),
             dragging_image: None,
+            history,
+            caret: None,
+            pending: Vec::new(),
+            replaced: false,
         }
     }
 
-    pub fn note_id(&self) -> &str {
-        &self.note_id
+    /// Formats the text at the cursor on the next frame.
+    #[cfg(test)]
+    pub fn format(&mut self, format: Format) {
+        self.pending.push(BarAction::Format(format));
     }
+
+    #[cfg(test)]
+    pub fn undo(&mut self) {
+        self.pending.push(BarAction::Undo);
+    }
+
+
+    pub fn can_undo(&self) -> bool {
+        self.history.can_undo()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        self.history.can_redo()
+    }
+
+    /// The format bar, wired to this editor.
+    pub fn format_bar(&mut self, ui: &mut egui::Ui, colors: &Colors, compact: bool) {
+        if let Some(action) = format::bar(ui, colors, compact, self.can_undo(), self.can_redo()) {
+            self.pending.push(action);
+        }
+    }
+
+
+    /// Shows `markdown` instead (the file changed on disk). The cursor stays
+    /// in the same block and place, as far as they still exist, and the
+    /// change can be undone like any other.
+    pub fn replace(&mut self, markdown: &str) {
+        let index = self.caret.and_then(|c| self.doc.index_of(c.uid).map(|i| (i, c.at)));
+        self.doc.reparse(markdown);
+        self.selected_image = None;
+        self.dragging_image = None;
+        self.focused_text = None;
+        let text_blocks: Vec<u64> =
+            self.doc.blocks.iter().filter(|b| matches!(b, Block::Text { .. })).map(Block::uid).collect();
+        self.caret = index.and_then(|(index, at)| {
+            let uid = match self.doc.blocks.get(index) {
+                Some(Block::Text { uid, .. }) => *uid,
+                _ => *text_blocks.last()?,
+            };
+            Some(Caret { uid, anchor: at, at })
+        });
+        self.replaced = true;
+    }
+
+    /// An image is selected (Esc deselects it rather than closing the panel).
+    pub fn has_selected_image(&self) -> bool {
+        self.selected_image.is_some()
+    }
+
 
     pub fn title(&self) -> String {
         match self.doc.blocks.first() {
@@ -111,24 +182,63 @@ impl Editor {
             self.focused_text = None;
         }
 
+        // What changed this frame, for the undo history: an edit of its own
+        // (`structural`), or typing grouped by block (`group`).
+        // Replaced from disk: a step in the history, but nothing to save
+        // (the file already says it).
+        let replaced = std::mem::take(&mut self.replaced);
+        let mut structural = replaced;
+        let mut restored = false;
+        let shortcuts_for_us = self.focused_text.is_some()
+            || self.selected_image.is_some()
+            || ctx.memory(|m| m.focused()).is_none();
+        if shortcuts_for_us {
+            let (redo, undo) = ctx.input_mut(|i| {
+                let redo = i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z)
+                    || i.consume_key(Modifiers::COMMAND, Key::Y);
+                (redo, i.consume_key(Modifiers::COMMAND, Key::Z))
+            });
+            if undo {
+                self.pending.push(BarAction::Undo);
+            }
+            if redo {
+                self.pending.push(BarAction::Redo);
+            }
+        }
+        if self.focused_text.is_some()
+            && let Some(f) = format::shortcut(&ctx)
+        {
+            self.pending.push(BarAction::Format(f));
+        }
+        for action in std::mem::take(&mut self.pending) {
+            match action {
+                BarAction::Undo | BarAction::Redo => {
+                    let snapshot = if action == BarAction::Undo { self.history.undo() } else { self.history.redo() };
+                    if let Some(snapshot) = snapshot.cloned() {
+                        self.restore(&ctx, snapshot);
+                        out.changed = true;
+                        restored = true;
+                    }
+                }
+                BarAction::Format(f) => {
+                    if self.apply_format(f) {
+                        out.changed = true;
+                        structural = true;
+                    }
+                }
+            }
+        }
+
+        let changed_before = out.changed;
         self.handle_paste(&ctx, store, &mut out);
         self.handle_drop(&ctx, store, &mut out);
         self.handle_image_keys(&ctx, store, &mut out);
         self.handle_text_keys(&ctx);
+        structural |= out.changed && !changed_before;
+        // Typing in one block (or resizing one image) groups into one step.
+        let mut group: Option<u64> = None;
 
-        let md_style = markdown::MdStyle {
-            size: 15.0,
-            text: colors.text,
-            weak: colors.text_weak,
-            marker: colors.outline_strong,
-            accent: colors.accent,
-            code_bg: colors.base,
-        };
-        let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap_width: f32| {
-            let mut job = markdown::layout_job(buf.as_str(), &md_style);
-            job.wrap.max_width = wrap_width;
-            ui.fonts_mut(|f| f.layout_job(job))
-        };
+        let md_style = crate::ui::md_style(colors);
 
         let empty_doc = self.doc.blocks.len() == 1
             && matches!(&self.doc.blocks[0], Block::Text { text, .. } if text.is_empty());
@@ -144,12 +254,33 @@ impl Editor {
                     let requested = self.focus_request.filter(|r| r.uid == uid);
                     if let Some(request) = requested {
                         let mut state = TextEditState::load(&ctx, id).unwrap_or_default();
-                        let at = request.at.min(text.chars().count());
-                        state.cursor.set_char_range(Some(CCursorRange::one(CCursor::new(at))));
+                        let len = text.chars().count();
+                        let at = request.at.min(len);
+                        let range = match request.anchor {
+                            Some(anchor) => CCursorRange {
+                                primary: CCursor::new(at),
+                                secondary: CCursor::new(anchor.min(len)),
+                                h_pos: None,
+                            },
+                            None => CCursorRange::one(CCursor::new(at)),
+                        };
+                        state.cursor.set_char_range(Some(range));
                         state.store(&ctx, id);
                         ctx.memory_mut(|m| m.request_focus(id));
                         self.focus_request = None;
                     }
+                    // Markup never shows (see hidden.rs), but a link's
+                    // address does while the cursor (as of last frame) is
+                    // in it, to type it.
+                    let cursor_before = self.focused_text.filter(|(u, _)| *u == uid).map(|(_, r)| r);
+                    let cursor = cursor_before.filter(|r| r.is_empty()).map(|r| r.primary.index.0);
+                    let block_style = markdown::MdStyle { cursor, ..md_style };
+                    let text_before = text.clone();
+                    let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap_width: f32| {
+                        let mut job = markdown::layout_job(buf.as_str(), &block_style);
+                        job.wrap.max_width = wrap_width;
+                        ui.fonts_mut(|f| f.layout_job(job))
+                    };
                     let mut edit = egui::TextEdit::multiline(text)
                         .id(id)
                         .frame(egui::Frame::NONE)
@@ -163,17 +294,56 @@ impl Editor {
                              Pega imágenes con Ctrl+V.",
                         );
                     }
-                    let shown = edit.show(ui);
+                    let mut shown = edit.show(ui);
+                    // Hidden markup takes no room: a click can land inside
+                    // it (between the `**`). Move it next to the text.
+                    let mut fixed_cursor = None;
+                    if shown.response.clicked()
+                        && let Some(range) = shown.cursor_range
+                        && range.is_empty()
+                    {
+                        fixed_cursor = markdown::snap(text, &block_style, range.primary.index.0);
+                    } else if shown.response.changed() {
+                        // Deleting must not leave half of some markup.
+                        let at = cursor_before.filter(|r| r.is_empty()).map(|r| r.primary.index.0);
+                        if let Some((fixed, at)) = crate::hidden::fix_edit(&text_before, text, at) {
+                            *text = fixed;
+                            fixed_cursor = Some(at);
+                        }
+                    } else if shown.response.has_focus()
+                        && let (Some(old), Some(new)) = (cursor_before, shown.cursor_range)
+                        && old.is_empty()
+                        && new.is_empty()
+                    {
+                        // Arrows: over hidden markup as if it weren't there.
+                        fixed_cursor = crate::hidden::fix_cursor(text, old.primary.index.0, new.primary.index.0);
+                    }
+                    if let Some(at) = fixed_cursor {
+                        let range = CCursorRange::one(CCursor::new(at));
+                        shown.state.cursor.set_char_range(Some(range));
+                        shown.state.clone().store(&ctx, id);
+                        shown.cursor_range = Some(range);
+                        ctx.request_repaint();
+                    }
                     if requested.is_some() {
                         shown.response.scroll_to_me(None);
                     }
-                    if shown.response.changed() {
+                    if shown.response.changed() && *text != text_before {
                         out.changed = true;
+                        if group.is_some_and(|g| g != uid) {
+                            structural = true;
+                        }
+                        group = Some(uid);
                     }
                     if shown.response.has_focus() {
                         self.selected_image = None;
                         if let Some(range) = shown.cursor_range {
                             self.focused_text = Some((uid, range));
+                            self.caret = Some(Caret {
+                                uid,
+                                anchor: range.secondary.index.0,
+                                at: range.primary.index.0,
+                            });
                         }
                     }
                     self.layouts.insert(
@@ -194,6 +364,7 @@ impl Editor {
                     if let Some(width) = shown.resized_to {
                         *size = Some(width.to_string());
                         out.changed = true;
+                        group = Some(uid);
                         self.select_image(&ctx, uid);
                     }
                     if response.clicked() || response.drag_started() {
@@ -247,6 +418,9 @@ impl Editor {
             }
         }
 
+        if matches!(action, Some(Action::RemoveImage(_) | Action::MoveImage(_) | Action::SetWidth(..))) {
+            structural = true;
+        }
         match action {
             Some(Action::RemoveImage(index)) => {
                 self.remove_image(index);
@@ -282,7 +456,7 @@ impl Editor {
             }
             Some(Action::FocusEnd) => {
                 if let Some(Block::Text { uid, .. }) = self.doc.blocks.last() {
-                    self.focus_request = Some(FocusRequest { uid: *uid, at: usize::MAX });
+                    self.focus_request = Some(FocusRequest { uid: *uid, at: usize::MAX, anchor: None });
                     self.selected_image = None;
                     ctx.request_repaint();
                 }
@@ -293,7 +467,63 @@ impl Editor {
             ctx.request_repaint();
         }
         self.layouts.retain(|uid, _| self.doc.index_of(*uid).is_some());
+        if self.caret.is_some_and(|c| self.doc.index_of(c.uid).is_none()) {
+            self.caret = None;
+        }
+
+        let snapshot_caret = if self.selected_image.is_some() { None } else { self.caret };
+        if (out.changed || replaced) && !restored {
+            let now = Snapshot {
+                blocks: self.doc.blocks.clone(),
+                caret: snapshot_caret,
+                selected_image: self.selected_image,
+            };
+            self.history.record(now, if structural { None } else { group });
+        } else {
+            self.history.moved(snapshot_caret, self.selected_image);
+        }
         out
+    }
+
+    /// Shows a state from the undo history.
+    fn restore(&mut self, ctx: &egui::Context, snapshot: Snapshot) {
+        self.doc.blocks = snapshot.blocks;
+        self.dragging_image = None;
+        self.selected_image = None;
+        let exists = |uid: u64| self.doc.index_of(uid).is_some();
+        if let Some(image) = snapshot.selected_image.filter(|&u| exists(u)) {
+            self.select_image(ctx, image);
+        } else if let Some(caret) = snapshot.caret.filter(|c| exists(c.uid)) {
+            self.caret = Some(caret);
+            self.focus_request = Some(FocusRequest { uid: caret.uid, at: caret.at, anchor: Some(caret.anchor) });
+        } else if let Some(Block::Text { uid, .. }) = self.doc.blocks.last() {
+            self.focus(*uid, usize::MAX);
+        }
+    }
+
+    /// Applies a format where the cursor was last; false if nothing changed.
+    fn apply_format(&mut self, f: Format) -> bool {
+        let caret = self.caret.or_else(|| {
+            // Nothing typed yet: the first block, at its end.
+            let uid = self.doc.blocks.first()?.uid();
+            let at = match &self.doc.blocks[0] {
+                Block::Text { text, .. } => text.chars().count(),
+                Block::Image { .. } => return None,
+            };
+            Some(Caret { uid, anchor: at, at })
+        });
+        let Some(caret) = caret else { return false };
+        let Some(index) = self.doc.index_of(caret.uid) else { return false };
+        let Block::Text { text, .. } = &mut self.doc.blocks[index] else {
+            return false;
+        };
+        let edit = format::apply(text, caret.anchor, caret.at, f);
+        let changed = edit.text != *text;
+        *text = edit.text;
+        self.selected_image = None;
+        self.caret = Some(Caret { uid: caret.uid, anchor: edit.anchor, at: edit.at });
+        self.focus_request = Some(FocusRequest { uid: caret.uid, at: edit.at, anchor: Some(edit.anchor) });
+        changed
     }
 
     fn select_image(&mut self, ctx: &egui::Context, uid: u64) {
@@ -308,7 +538,7 @@ impl Editor {
 
     fn focus(&mut self, uid: u64, at: usize) {
         self.selected_image = None;
-        self.focus_request = Some(FocusRequest { uid, at });
+        self.focus_request = Some(FocusRequest { uid, at, anchor: None });
     }
 
     fn remove_image(&mut self, index: usize) {
@@ -685,12 +915,16 @@ mod tests {
         }
 
         fn key(&mut self, key: Key) -> EditorOutput {
+            self.key_with(Modifiers::NONE, key)
+        }
+
+        fn key_with(&mut self, modifiers: Modifiers, key: Key) -> EditorOutput {
             let press = |pressed| Event::Key {
                 key,
                 physical_key: None,
                 pressed,
                 repeat: false,
-                modifiers: Modifiers::NONE,
+                modifiers,
             };
             let out = self.frame(vec![press(true), press(false)]);
             self.frame(vec![]); // apply focus requests
@@ -817,6 +1051,172 @@ mod tests {
         assert_eq!(h.markdown(), "![](x.png)\ntexto", "first Backspace only selects");
         h.key(Key::Escape);
         assert_eq!(h.editor.selected_image, None);
+    }
+
+    #[test]
+    fn ctrl_z_undoes_typing_and_image_removal() {
+        let mut h = Harness::new("undo", "arriba\n![](x.png)\nabajo");
+        let image_uid = h.editor.doc.blocks[1].uid();
+        h.frame(vec![Event::Text("!".into())]);
+        assert_eq!(h.markdown(), "arriba!\n![](x.png)\nabajo");
+        h.key(Key::ArrowDown);
+        assert_eq!(h.editor.selected_image, Some(image_uid));
+        h.key(Key::Delete);
+        assert_eq!(h.markdown(), "arriba!\nabajo");
+
+        let out = h.key_with(Modifiers::COMMAND, Key::Z);
+        assert!(out.changed, "undo marks the note for saving");
+        assert_eq!(h.markdown(), "arriba!\n![](x.png)\nabajo");
+        assert_eq!(h.editor.selected_image, Some(image_uid), "the image is selected again");
+        h.key_with(Modifiers::COMMAND, Key::Z);
+        assert_eq!(h.markdown(), "arriba\n![](x.png)\nabajo");
+        h.key_with(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z);
+        assert_eq!(h.markdown(), "arriba!\n![](x.png)\nabajo");
+    }
+
+    /// The bar's buttons one after another on the word at the cursor, as
+    /// clicked (each click takes the focus off the text): color, another
+    /// color, highlight on and off. No markup piles up, and the cursor
+    /// stays in the word.
+    #[test]
+    fn color_then_highlight_from_the_bar() {
+        let a = Format::Color(Some("#f38ba8"));
+        let b = Format::Color(Some("#fab387"));
+        let span = |hex: &str, inner: &str| format!("Gatito\n<span style=\"color:{hex}\">{inner}</span>");
+        for (seq, expected) in [
+            (vec![a, b, Format::Highlight, Format::Highlight], span("#fab387", "Hola")),
+            (vec![Format::Highlight, a, b, Format::Highlight], "Gatito\n<span style=\"color:#fab387\">Hola</span>".to_owned()),
+            (vec![a, Format::Highlight, b, Format::Highlight, Format::Highlight], span("#fab387", "==Hola==")),
+        ] {
+            let mut h = Harness::new("color-highlight", "Gatito\nHola");
+            let uid = h.editor.doc.blocks[0].uid();
+            h.editor.focus_request = Some(FocusRequest { uid, at: 9, anchor: None });
+            for _ in 0..3 {
+                h.frame(vec![]);
+            }
+            for f in &seq {
+                h.ctx.memory_mut(|m| m.stop_text_input());
+                h.frame(vec![]);
+                h.editor.format(*f);
+                h.frame(vec![]);
+                h.frame(vec![]);
+                let md = h.markdown();
+                let caret = h.editor.caret.unwrap().at;
+                let hola = md[..md.find("Hola").unwrap()].chars().count();
+                assert!((hola..=hola + 4).contains(&caret), "{seq:?}: cursor {caret} out of the word in {md:?}");
+            }
+            assert_eq!(h.markdown(), expected, "{seq:?}");
+        }
+    }
+
+    #[test]
+    fn ctrl_b_bolds_the_word_and_the_bar_works_without_focus() {
+        let mut h = Harness::new("format", "hola mundo");
+        h.key_with(Modifiers::COMMAND, Key::B);
+        assert_eq!(h.markdown(), "hola **mundo**");
+        // Typing goes on where the cursor was: inside the word.
+        h.frame(vec![Event::Text("s".into())]);
+        assert_eq!(h.markdown(), "hola **mundos**");
+
+        // The bar's buttons take the focus: the format still lands.
+        h.ctx.memory_mut(|m| m.stop_text_input());
+        h.frame(vec![]);
+        h.editor.format(Format::Heading(1));
+        h.frame(vec![]);
+        assert_eq!(h.markdown(), "# hola **mundos**");
+        h.editor.undo();
+        h.frame(vec![]);
+        assert_eq!(h.markdown(), "hola **mundos**");
+    }
+
+    #[test]
+    fn a_click_never_lands_inside_hidden_markup() {
+        let mut h = Harness::new("snap", "hola **mundo** fin");
+        let (galley, pos) = h
+            .layouts_of_kind(|l| match l {
+                BlockLayout::Text { galley, pos } => Some((galley.clone(), *pos)),
+                _ => None,
+            })
+            .unwrap();
+        // Between the closing stars, which take no room.
+        let at = pos + galley.pos_from_cursor(CCursor::new(13)).center().to_vec2();
+        let button = |pressed| Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        h.frame(vec![Event::PointerMoved(at)]);
+        h.frame(vec![button(true)]);
+        h.frame(vec![button(false)]);
+        h.frame(vec![]);
+        let caret = h.editor.caret.expect("the click focused the text");
+        assert!(![6, 13].contains(&caret.at), "the cursor split the stars: {}", caret.at);
+        h.frame(vec![Event::Text("s".into())]);
+        assert!(
+            ["hola **mundos** fin", "hola **mundo**s fin"].contains(&h.markdown().as_str()),
+            "{}",
+            h.markdown()
+        );
+    }
+
+    #[test]
+    fn markup_never_shows_and_editing_keeps_it_whole() {
+        let mut h = Harness::new("hidden", "hola **mundo** fin");
+        let uid = h.editor.doc.blocks[0].uid();
+        let stars_hidden = |h: &Harness| -> bool {
+            let galley = h
+                .layouts_of_kind(|l| match l {
+                    BlockLayout::Text { galley, .. } => Some(galley.clone()),
+                    _ => None,
+                })
+                .unwrap();
+            let job = &galley.job;
+            job.sections
+                .iter()
+                .filter(|s| &job.text[s.byte_range.start.0..s.byte_range.end.0] == "**")
+                .all(|s| s.format.font_id.size < 2.0)
+        };
+        let place = |h: &mut Harness, at: usize| {
+            h.editor.focus_request = Some(FocusRequest { uid, at, anchor: None });
+            for _ in 0..3 {
+                h.frame(vec![]);
+            }
+        };
+        // With the cursor right in the word: still hidden.
+        place(&mut h, 9);
+        assert!(stars_hidden(&h));
+
+        // Backspace right after the stars: the "o" goes, not a star.
+        place(&mut h, 14);
+        h.key(Key::Backspace);
+        assert_eq!(h.markdown(), "hola **mund** fin");
+        // Delete right before the opening stars: the "m" goes.
+        place(&mut h, 5);
+        h.key(Key::Delete);
+        assert_eq!(h.markdown(), "hola **und** fin");
+
+        // Right from the end of "und" (8+... = 10): past the stars and the
+        // space, in one press.
+        place(&mut h, 10);
+        h.key(Key::ArrowRight);
+        assert_eq!(h.editor.caret.map(|c| c.at), Some(13));
+        // And back.
+        h.key(Key::ArrowLeft);
+        h.key(Key::ArrowLeft);
+        assert_eq!(h.editor.caret.map(|c| c.at), Some(9));
+    }
+
+    #[test]
+    fn replacing_from_disk_can_be_undone() {
+        let mut h = Harness::new("replace", "mío");
+        h.editor.replace("de otro lado");
+        let out = h.frame(vec![]);
+        assert!(!out.changed, "the file already has it: nothing to save");
+        assert_eq!(h.markdown(), "de otro lado");
+        let out = h.key_with(Modifiers::COMMAND, Key::Z);
+        assert!(out.changed, "going back is an edit, saved over the file");
+        assert_eq!(h.markdown(), "mío");
     }
 
     #[test]

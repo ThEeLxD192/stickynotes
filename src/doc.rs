@@ -125,7 +125,17 @@ impl Doc {
     }
 
     pub fn parse(markdown: &str) -> Self {
-        let mut doc = Doc::default();
+        Self::parse_numbered_from(markdown, 0)
+    }
+
+    /// Replaces the whole note with `markdown`, with new block uids (never
+    /// used before, so undo history can still name the old blocks).
+    pub fn reparse(&mut self, markdown: &str) {
+        *self = Self::parse_numbered_from(markdown, self.next_uid);
+    }
+
+    fn parse_numbered_from(markdown: &str, next_uid: u64) -> Self {
+        let mut doc = Doc { blocks: Vec::new(), next_uid };
         let mut raw = Vec::new();
         let mut pending: Option<Vec<&str>> = None;
         let mut in_fence = false;

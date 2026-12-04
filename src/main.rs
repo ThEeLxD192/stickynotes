@@ -1,34 +1,59 @@
 mod clipboard;
+mod desktop;
 mod doc;
 mod editor;
 mod fonts;
+mod format;
+mod hidden;
+mod history;
+mod icons;
 mod images;
 mod ipc;
 mod markdown;
+mod panel;
+mod request;
+mod session;
+mod snapshot;
 mod store;
 mod theme;
 mod ui;
 mod wayland;
 
+use desktop::DesktopNote;
+use desktop::DesktopState;
 use ipc::Command;
+use panel::Drag;
+use panel::Panel;
+use request::Request;
 use smithay_client_toolkit::shell::WaylandSurface;
-use smithay_client_toolkit::shell::xdg::window::WindowDecorations;
+use smithay_client_toolkit::shell::wlr_layer::KeyboardInteractivity;
+use smithay_client_toolkit::shell::wlr_layer::Layer;
+use smithay_client_toolkit::shell::wlr_layer::LayerSurface;
+use smithay_client_toolkit::seat::pointer::PointerEventKind;
+use ui::NotesApp;
 use wayland::Application;
 use wayland::DispatchToken;
 use wayland::EguiSurfaceState;
 use wayland::WaylandEvent;
+use wayland_client::protocol::wl_output::WlOutput;
 
-/// Hyprland window rules can match this.
-const APP_ID: &str = "stickynotes";
+/// Layer-shell namespace of the panel.
+const NAMESPACE: &str = "stickynotes";
+/// Longest wait for the monitors' names before showing desktop notes.
+const WAIT_FOR_OUTPUTS: std::time::Duration = std::time::Duration::from_millis(1500);
 
 const USAGE: &str = "Uso:
-  stickynotes                abre la ventana de notas
+  stickynotes                abre el panel de notas
+  stickynotes toggle         lo abre, o lo cierra si ya está abierto
   stickynotes new            crea una nota y la abre
   stickynotes open <id>      abre la nota <id>
-  stickynotes list --json    lista las notas (id, título, modificada) y sale
-  stickynotes --font-lab     abre la prueba de fuentes
+  stickynotes desktop        muestra las notas del escritorio, sin el panel
+                             (para el inicio de sesión)
+  stickynotes quit           cierra el panel y las notas del escritorio
+  stickynotes list --json    lista las notas (id, título, modificada,
+                             si está en el escritorio) y sale
 
-Si ya hay una ventana abierta, el comando va a esa ventana.";
+Si stickynotes ya está abierto, el comando va a esa instancia.";
 
 /// What wakes the main loop.
 enum LoopEvent {
@@ -39,6 +64,7 @@ enum LoopEvent {
 fn list_json() -> Result<String, String> {
     let store = store::Store::open().map_err(|e| e.to_string())?;
     let notes = store.list().map_err(|e| e.to_string())?;
+    let desktop = DesktopState::load();
     let entries: Vec<_> = notes
         .iter()
         .map(|n| {
@@ -49,10 +75,455 @@ fn list_json() -> Result<String, String> {
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_secs())
                     .unwrap_or(0),
+                "desktop": desktop.get(&n.id).is_some(),
             })
         })
         .collect();
     serde_json::to_string(&entries).map_err(|e| e.to_string())
+}
+
+/// What a surface shows: the panel or a desktop note.
+trait Content {
+    fn ui(&mut self, ui: &mut egui::Ui);
+    fn panel_drag(&self) -> Option<Drag>;
+    fn take_panel_drag_ended(&mut self) -> bool;
+}
+
+impl Content for NotesApp {
+    fn ui(&mut self, ui: &mut egui::Ui) {
+        NotesApp::ui(self, ui)
+    }
+    fn panel_drag(&self) -> Option<Drag> {
+        NotesApp::panel_drag(self)
+    }
+    fn take_panel_drag_ended(&mut self) -> bool {
+        NotesApp::take_panel_drag_ended(self)
+    }
+}
+
+impl Content for DesktopNote {
+    fn ui(&mut self, ui: &mut egui::Ui) {
+        DesktopNote::ui(self, ui)
+    }
+    fn panel_drag(&self) -> Option<Drag> {
+        DesktopNote::panel_drag(self)
+    }
+    fn take_panel_drag_ended(&mut self) -> bool {
+        DesktopNote::take_panel_drag_ended(self)
+    }
+}
+
+/// A layer-shell surface: how it is drawn, where it is, what it shows.
+struct View<C> {
+    /// First, so the GPU surface goes before the Wayland surface.
+    surface: EguiSurfaceState<LayerSurface>,
+    place: Panel,
+    content: C,
+    /// A desktop note shown on another monitor than its own, which is
+    /// unplugged: it moves back when that one returns.
+    fallback: bool,
+    /// Desktop notes take the keyboard only while the pointer is on them or
+    /// they are being typed in: Hyprland gives the keyboard to any layer
+    /// that may take it as soon as it appears, and a note showing up at
+    /// login must not steal it from the windows.
+    pointer_inside: bool,
+    keyboard: bool,
+    interactive: bool,
+}
+
+impl<C: Content> View<C> {
+    fn new(surface: EguiSurfaceState<LayerSurface>, place: Panel, content: C, fallback: bool, interactive: bool) -> Self {
+        Self { surface, place, content, fallback, pointer_inside: false, keyboard: false, interactive }
+    }
+
+    fn is(&self, layer: &LayerSurface) -> bool {
+        self.surface.is_surface(layer.wl_surface())
+    }
+
+    /// Lets the surface take the keyboard on click, or not.
+    fn set_interactive(&mut self, interactive: bool) {
+        if self.interactive == interactive {
+            return;
+        }
+        self.interactive = interactive;
+        let mode = if interactive { KeyboardInteractivity::OnDemand } else { KeyboardInteractivity::None };
+        self.surface.set_keyboard_interactivity(mode);
+        self.surface.wl_surface().commit();
+    }
+
+    /// Follows the pointer and keyboard in and out of a desktop note.
+    fn track_focus(&mut self, events: &[WaylandEvent]) {
+        for e in events {
+            match e {
+                WaylandEvent::PointerEvent((s, _, kind)) if self.surface.is_surface(s) => match kind {
+                    PointerEventKind::Enter { .. } => self.pointer_inside = true,
+                    PointerEventKind::Leave { .. } => self.pointer_inside = false,
+                    _ => {}
+                },
+                WaylandEvent::KeyboardEnter(s, ..) if self.surface.is_surface(s) => self.keyboard = true,
+                WaylandEvent::KeyboardLeave(s) if self.surface.is_surface(s) => self.keyboard = false,
+                _ => {}
+            }
+        }
+        self.set_interactive(self.pointer_inside || self.keyboard);
+    }
+
+    /// Handles Wayland events for this surface; returns where it ended up
+    /// if a move or resize just ended.
+    fn handle(&mut self, app: &mut Application, events: &[WaylandEvent]) -> Option<panel::Geometry> {
+        // Moving or resizing: follow the pointer.
+        if let Some(drag) = self.content.panel_drag() {
+            for e in events {
+                if let WaylandEvent::RelativeMotion(dx, dy) = e {
+                    self.place.drag(drag, *dx, *dy);
+                }
+            }
+        }
+        let content = &mut self.content;
+        self.surface.handle_events(app, events, &mut |ui| content.ui(ui));
+        self.content.take_panel_drag_ended().then(|| self.place.drag_ended())
+    }
+}
+
+/// Who sent a request: the panel, or the desktop note of a note id.
+#[derive(Clone, PartialEq, Eq)]
+enum Origin {
+    Panel,
+    Note(String),
+}
+
+/// Every surface of the app, and the notes on the desktop.
+struct Shell {
+    app: Application,
+    panel: Option<View<NotesApp>>,
+    notes: Vec<View<DesktopNote>>,
+    desktop: DesktopState,
+    /// The desktop notes were put up (once the monitors are known).
+    desktop_shown: bool,
+    started: std::time::Instant,
+    quit: bool,
+}
+
+impl Shell {
+    /// Keeps running while something is on screen, or desktop notes wait
+    /// for their monitor.
+    fn alive(&self) -> bool {
+        !self.quit && (self.panel.is_some() || !self.desktop.notes.is_empty())
+    }
+
+    fn open_panel(&mut self) {
+        if self.panel.is_some() {
+            return;
+        }
+        // A layer-shell panel rather than a window: it floats over the
+        // windows of the focused monitor with no compositor rules, and moves
+        // and resizes itself (see panel.rs). It takes the keyboard when
+        // clicked, so the other windows stay usable.
+        let layer = self.app.layer_shell.create_layer_surface(
+            &self.app.qh,
+            self.app.compositor_state.create_surface(&self.app.qh),
+            Layer::Top,
+            Some(NAMESPACE),
+            None,
+        );
+        layer.set_keyboard_interactivity(KeyboardInteractivity::OnDemand);
+        let place = Panel::main(layer.clone());
+        let (width, height) = panel::DEFAULT_SIZE;
+        let surface = EguiSurfaceState::new(&self.app, layer, width as u32, height as u32);
+        let mut content = NotesApp::new();
+        content.set_desktop(self.desktop.ids());
+        self.panel = Some(View::new(surface, place, content, false, true));
+    }
+
+    fn close_panel(&mut self) {
+        if let Some(mut view) = self.panel.take() {
+            view.content.save_now();
+            let requests = view.content.take_requests();
+            drop(view);
+            self.handle_requests(Origin::Panel, requests);
+        }
+    }
+
+    fn output_named(&self, name: &str) -> Option<WlOutput> {
+        let outputs = &self.app.output_state;
+        outputs.outputs().find(|o| outputs.info(o).and_then(|i| i.name).as_deref() == Some(name))
+    }
+
+    fn output_name(&self, output: &WlOutput) -> Option<String> {
+        self.app.output_state.info(output).and_then(|i| i.name)
+    }
+
+    /// Puts a desktop note on screen: on its monitor if it is plugged in,
+    /// else on the focused one for now.
+    fn show_note(&mut self, id: &str) {
+        let Some(entry) = self.desktop.get(id).cloned() else { return };
+        log::debug!("showing desktop note {id} ({entry:?})");
+        let wanted = entry.output.as_deref().map(|name| (name, self.output_named(name)));
+        let fallback = matches!(wanted, Some((_, None)));
+        let output = wanted.and_then(|(_, o)| o);
+        let layer = self.app.layer_shell.create_layer_surface(
+            &self.app.qh,
+            self.app.compositor_state.create_surface(&self.app.qh),
+            Layer::Bottom,
+            Some(desktop::NAMESPACE),
+            output.as_ref(),
+        );
+        layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+        let cascade = self.notes.len() as i32;
+        let place = Panel::new(layer.clone(), entry.geometry, desktop::SIZES, panel::Placement::Cascade(cascade));
+        let (width, height) = desktop::SIZES.default;
+        let surface = EguiSurfaceState::new(&self.app, layer, width as u32, height as u32);
+        let content = DesktopNote::new(id, entry.tint);
+        self.notes.push(View::new(surface, place, content, fallback, false));
+    }
+
+    /// Takes a desktop note's surface down (the note stays in the state).
+    fn hide_note(&mut self, id: &str, save: bool) {
+        if let Some(index) = self.notes.iter().position(|v| v.content.id() == id) {
+            log::debug!("hiding desktop note {id}");
+            let mut view = self.notes.remove(index);
+            if save {
+                view.content.save_now();
+            }
+            let requests = view.content.take_requests();
+            drop(view);
+            self.handle_requests(Origin::Note(id.to_owned()), requests);
+        }
+    }
+
+    /// Shows the desktop notes that have no surface.
+    fn show_missing_notes(&mut self) {
+        let missing: Vec<String> = self
+            .desktop
+            .notes
+            .iter()
+            .filter(|e| !self.notes.iter().any(|v| v.content.id() == e.id))
+            .map(|e| e.id.clone())
+            .collect();
+        for id in missing {
+            self.show_note(&id);
+        }
+    }
+
+    fn desktop_changed(&mut self) {
+        self.desktop.save();
+        let ids = self.desktop.ids();
+        if let Some(panel) = &mut self.panel {
+            panel.content.set_desktop(ids);
+            panel.surface.request_frame();
+        }
+    }
+
+    fn handle_requests(&mut self, origin: Origin, requests: Vec<Request>) {
+        for request in requests {
+            match request {
+                Request::PinToDesktop(id) => {
+                    if self.desktop.add(&id) {
+                        self.show_note(&id);
+                        self.desktop_changed();
+                    }
+                }
+                Request::UnpinFromDesktop(id) => {
+                    self.hide_note(&id, true);
+                    if self.desktop.remove(&id) {
+                        self.desktop_changed();
+                    }
+                }
+                Request::Trashed(id) => {
+                    // The file is gone: nothing to save.
+                    self.hide_note(&id, false);
+                    if self.desktop.remove(&id) {
+                        self.desktop_changed();
+                    }
+                }
+                Request::OpenInPanel(id) => {
+                    self.open_panel();
+                    if let Some(panel) = &mut self.panel {
+                        panel.content.open_by_id(&id);
+                        panel.surface.request_frame();
+                    }
+                }
+                Request::Saved(id) => {
+                    if origin != Origin::Panel
+                        && let Some(panel) = &mut self.panel
+                    {
+                        let ctx = panel.surface.context().clone();
+                        panel.content.note_saved_elsewhere(&id, &ctx);
+                        panel.surface.request_frame();
+                    }
+                    for view in &mut self.notes {
+                        if origin != Origin::Note(view.content.id().to_owned()) && view.content.id() == id {
+                            let ctx = view.surface.context().clone();
+                            view.content.note_saved_elsewhere(&ctx);
+                            view.surface.request_frame();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn on_wayland(&mut self, token: DispatchToken) {
+        let mut events = self.app.dispatch_pending(token);
+
+        // The first configure of each surface only measures its monitor: it
+        // is taken out, the surface never draws at that size.
+        events.retain(|e| match e {
+            WaylandEvent::LayerShellConfigure(layer, config) => !self.takes_area(layer, config.new_size),
+            _ => true,
+        });
+
+        let mut panel_requests = Vec::new();
+        if let Some(view) = &mut self.panel {
+            if let Some(geometry) = view.handle(&mut self.app, &events) {
+                panel::save(geometry);
+            }
+            panel_requests = view.content.take_requests();
+            // Esc, "Cerrar", or the compositor closed it (its monitor left).
+            let closed = events
+                .iter()
+                .any(|e| matches!(e, WaylandEvent::LayerShellClosed(l) if view.is(l)));
+            if view.content.close_requested() || closed {
+                self.close_panel();
+            }
+        }
+        self.handle_requests(Origin::Panel, panel_requests);
+
+        let mut note_requests = Vec::new();
+        let mut closed_notes = Vec::new();
+        for view in &mut self.notes {
+            let id = view.content.id().to_owned();
+            view.track_focus(&events);
+            if let Some(geometry) = view.handle(&mut self.app, &events)
+                && let Some(entry) = self.desktop.get_mut(&id)
+            {
+                entry.geometry = Some(geometry);
+                self.desktop.save();
+            }
+            if let Some(tint) = view.content.take_tint_change()
+                && let Some(entry) = self.desktop.get_mut(&id)
+            {
+                entry.tint = tint;
+                self.desktop.save();
+            }
+            note_requests.push((id.clone(), view.content.take_requests()));
+            if events.iter().any(|e| matches!(e, WaylandEvent::LayerShellClosed(l) if view.is(l))) {
+                closed_notes.push(id);
+            }
+        }
+        for (id, requests) in note_requests {
+            self.handle_requests(Origin::Note(id), requests);
+        }
+
+        // Monitors: remember where each note is, follow them when they come
+        // and go.
+        let mut show_again = false;
+        for e in &events {
+            match e {
+                WaylandEvent::SurfaceEnteredOutput(surface, output) => {
+                    let name = self.output_name(output);
+                    if let Some(view) = self.notes.iter().find(|v| v.surface.is_surface(surface))
+                        && !view.fallback
+                        && let Some(entry) = self.desktop.get_mut(view.content.id())
+                        && entry.output.is_none()
+                        && name.is_some()
+                    {
+                        entry.output = name;
+                        self.desktop.save();
+                    }
+                }
+                WaylandEvent::OutputCreated(output) | WaylandEvent::OutputUpdated(output) => {
+                    // A note's own monitor is back: move the note home.
+                    if let Some(name) = self.output_name(output) {
+                        let home: Vec<String> = self
+                            .notes
+                            .iter()
+                            .filter(|v| v.fallback)
+                            .filter(|v| self.desktop.get(v.content.id()).and_then(|e| e.output.as_deref()) == Some(name.as_str()))
+                            .map(|v| v.content.id().to_owned())
+                            .collect();
+                        for id in home {
+                            self.hide_note(&id, true);
+                            show_again = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        for id in closed_notes {
+            log::debug!("the compositor closed desktop note {id}");
+            // Its monitor went away: it comes back on another one.
+            self.hide_note(&id, true);
+            show_again = true;
+        }
+
+        if show_again && self.desktop_shown {
+            self.show_missing_notes();
+        }
+        self.show_desktop_when_ready();
+    }
+
+    /// Whether this configure of `layer` was the first one, which only
+    /// measures the monitor's free area (see panel.rs).
+    fn takes_area(&mut self, layer: &LayerSurface, size: (u32, u32)) -> bool {
+        if let Some(view) = &mut self.panel
+            && view.is(layer)
+        {
+            return view.place.take_area(size);
+        }
+        self.notes.iter_mut().find(|v| v.is(layer)).is_some_and(|v| v.place.take_area(size))
+    }
+
+    /// Puts the desktop notes up the first time, once the monitors' names
+    /// are known (they arrive a few events after the monitors), so each note
+    /// goes straight to its own monitor; or after a while without them.
+    fn show_desktop_when_ready(&mut self) {
+        if self.desktop_shown {
+            return;
+        }
+        let outputs = &self.app.output_state;
+        let named = outputs.outputs().next().is_some()
+            && outputs.outputs().all(|o| outputs.info(&o).is_some_and(|i| i.name.is_some()));
+        if named || self.started.elapsed() >= WAIT_FOR_OUTPUTS {
+            self.desktop_shown = true;
+            self.show_missing_notes();
+        }
+    }
+
+    fn on_command(&mut self, command: Command) {
+        match command {
+            Command::Show => self.open_panel(),
+            Command::Toggle => {
+                if self.panel.is_some() {
+                    self.close_panel();
+                } else {
+                    self.open_panel();
+                }
+            }
+            Command::New | Command::Open(_) => {
+                self.open_panel();
+                if let Some(panel) = &mut self.panel {
+                    panel.content.apply(command);
+                }
+            }
+            Command::Desktop => {}
+            Command::Quit => self.quit = true,
+        }
+        if let Some(panel) = &mut self.panel {
+            panel.surface.request_frame();
+        }
+    }
+
+    /// Saves every open note.
+    fn save_all(&mut self) {
+        if let Some(panel) = &mut self.panel {
+            panel.content.save_now();
+        }
+        for view in &mut self.notes {
+            view.content.save_now();
+        }
+    }
 }
 
 fn main() {
@@ -60,14 +531,36 @@ fn main() {
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    let mut view = ui::View::Notes;
     let command = match args.as_slice() {
         [] => Command::Show,
+        ["toggle"] => Command::Toggle,
         ["new"] => Command::New,
         ["open", id] => Command::Open((*id).to_owned()),
-        ["--font-lab"] => {
-            view = ui::View::FontLab;
-            Command::Show
+        ["desktop"] => Command::Desktop,
+        ["quit"] => Command::Quit,
+        // Undocumented: for checking the look without a window.
+        ["--snapshot", file] => {
+            let (w, h) = panel::DEFAULT_SIZE;
+            let mut notes = NotesApp::new();
+            let path = std::path::Path::new(file);
+            if let Err(e) = snapshot::save(path, w as u32, h as u32, false, |ui| notes.ui(ui)) {
+                eprintln!("stickynotes: {e}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        ["--snapshot-note", id, file, size @ ..] if size.len() <= 1 => {
+            // Optional size: WIDTHxHEIGHT.
+            let parsed = size.first().and_then(|s| s.split_once('x')).and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)));
+            let (w, h): (i32, i32) = parsed.unwrap_or(desktop::SIZES.default);
+            let tint = DesktopState::load().get(id).map(|e| e.tint).unwrap_or_default();
+            let mut note = DesktopNote::new(id, tint);
+            let path = std::path::Path::new(file);
+            if let Err(e) = snapshot::save(path, w as u32, h as u32, true, |ui| note.ui(ui)) {
+                eprintln!("stickynotes: {e}");
+                std::process::exit(1);
+            }
+            return;
         }
         ["list", "--json"] => match list_json() {
             Ok(json) => {
@@ -90,8 +583,16 @@ fn main() {
     };
 
     // Already running: hand it the command.
-    if view == ui::View::Notes && ipc::send(&command) {
+    if ipc::send(&command) {
         return;
+    }
+    let desktop = DesktopState::load();
+    match command {
+        // Nothing running to close.
+        Command::Quit => return,
+        // Nothing to show.
+        Command::Desktop if desktop.notes.is_empty() => return,
+        _ => {}
     }
 
     let (tx, rx) = std::sync::mpsc::channel::<LoopEvent>();
@@ -108,43 +609,45 @@ fn main() {
             None
         }
     };
-
-    let window = app.xdg_shell.create_window(
-        app.compositor_state.create_surface(&app.qh),
-        WindowDecorations::ServerDefault,
-        &app.qh,
-    );
-    window.set_title("Notas");
-    window.set_app_id(APP_ID);
-    window.set_min_size(Some((520, 360)));
-    window.commit();
-
-    let mut surface = EguiSurfaceState::new(&app, &window, 960, 640);
-    let mut notes = ui::NotesApp::new(view);
-    notes.apply(command);
-
     app.run_dispatcher();
 
-    while let Ok(event) = rx.recv() {
-        match event {
-            LoopEvent::Wayland(token) => {
-                let events = app.dispatch_pending(token);
-                surface.handle_events(&mut app, &events, &mut |ui| notes.ui(ui));
-                if events
-                    .iter()
-                    .any(|e| matches!(e, WaylandEvent::WindowRequestClose(_)))
-                {
-                    break;
+    let mut shell = Shell {
+        app,
+        panel: None,
+        notes: Vec::new(),
+        desktop,
+        desktop_shown: false,
+        started: std::time::Instant::now(),
+        quit: false,
+    };
+    // A fresh start has nothing to close: `toggle` opens.
+    match command {
+        Command::Toggle => shell.on_command(Command::Show),
+        command => shell.on_command(command),
+    }
+
+    while shell.alive() {
+        // Until the desktop notes are up, wake up now and then to check.
+        let event = if shell.desktop_shown {
+            rx.recv().ok()
+        } else {
+            match rx.recv_timeout(std::time::Duration::from_millis(100)) {
+                Ok(event) => Some(event),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    shell.show_desktop_when_ready();
+                    continue;
                 }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => None,
             }
-            LoopEvent::Command(command) => {
-                notes.apply(command);
-                surface.request_frame();
-            }
+        };
+        let Some(event) = event else { break };
+        match event {
+            LoopEvent::Wayland(token) => shell.on_wayland(token),
+            LoopEvent::Command(command) => shell.on_command(command),
         }
     }
 
-    notes.save_now();
+    shell.save_all();
     drop(server);
     // The Wayland reader thread is blocked in a read; leave without joining it.
     std::process::exit(0);

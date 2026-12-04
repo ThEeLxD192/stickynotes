@@ -14,6 +14,30 @@ pub struct NoteMeta {
     pub id: String,
     pub title: String,
     pub modified: SystemTime,
+    /// When the note was made: from its id (the app names notes after their
+    /// creation time), else its modification time. Files are replaced on
+    /// every save, so the file system's birth time is no use.
+    pub created: SystemTime,
+    /// The whole text, for searching.
+    pub text: String,
+}
+
+/// What a note file looked like when it was last read or written: if it
+/// changes, someone else wrote it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stamp {
+    modified: SystemTime,
+    len: u64,
+}
+
+/// A note in the trash. `name` is its file name there, without `.md`.
+#[derive(Clone, Debug)]
+pub struct TrashedNote {
+    pub name: String,
+    pub title: String,
+    /// When it was moved to the trash.
+    pub trashed: SystemTime,
+    pub text: String,
 }
 
 pub struct Store {
@@ -57,6 +81,8 @@ impl Store {
                 id: id.to_owned(),
                 title: title_of(&text),
                 modified,
+                created: created_from_id(id).unwrap_or(modified),
+                text,
             });
         }
         notes.sort_by(|a, b| b.modified.cmp(&a.modified));
@@ -65,6 +91,21 @@ impl Store {
 
     pub fn load(&self, id: &str) -> io::Result<String> {
         fs::read_to_string(self.path(id))
+    }
+
+    /// The note file's stamp; `None` if it doesn't exist.
+    pub fn stamp(&self, id: &str) -> Option<Stamp> {
+        let meta = fs::metadata(self.path(id)).ok()?;
+        Some(Stamp {
+            modified: meta.modified().ok()?,
+            len: meta.len(),
+        })
+    }
+
+    /// The folder's own modification time: it changes when notes are
+    /// created, deleted or saved (saving renames a temporary file).
+    pub fn dir_stamp(&self) -> Option<SystemTime> {
+        fs::metadata(&self.dir).ok()?.modified().ok()
     }
 
     /// Writes through a temporary file and a rename, so a crash mid-write
@@ -88,19 +129,110 @@ impl Store {
         Ok(id)
     }
 
+    fn trash_dir(&self) -> PathBuf {
+        self.dir.join(TRASH)
+    }
+
     /// Moves the note, and its attachments, to the trash folder instead of
-    /// deleting them.
-    pub fn trash(&self, id: &str) -> io::Result<()> {
-        let trash = self.dir.join(".trash");
+    /// deleting them. Returns its name in the trash.
+    ///
+    /// The note and its attachments get the same name there, and the note's
+    /// links follow it, so the trash folder is consistent on its own (and
+    /// Obsidian shows the images of a note in its trash).
+    pub fn trash(&self, id: &str) -> io::Result<String> {
+        let trash = self.trash_dir();
+        let trash_attachments = trash.join(ATTACHMENTS);
         fs::create_dir_all(&trash)?;
-        let note = free_path(&trash, id, ".md");
+        let name = free_name(id, |name| {
+            !trash.join(format!("{name}.md")).exists() && !trash_attachments.join(name).exists()
+        });
         let attachments = self.attachments_dir(id);
         if attachments.is_dir() {
-            let trash_attachments = trash.join(ATTACHMENTS);
             fs::create_dir_all(&trash_attachments)?;
-            fs::rename(&attachments, free_path(&trash_attachments, id, ""))?;
+            fs::rename(&attachments, trash_attachments.join(&name))?;
         }
-        fs::rename(self.path(id), note)
+        let target = trash.join(format!("{name}.md"));
+        if name == id {
+            fs::rename(self.path(id), target)?;
+        } else {
+            let text = fs::read_to_string(self.path(id))?;
+            fs::write(&target, relink(&text, id, &name))?;
+            fs::remove_file(self.path(id))?;
+        }
+        Ok(name)
+    }
+
+    /// The notes in the trash, most recently trashed first.
+    pub fn list_trash(&self) -> io::Result<Vec<TrashedNote>> {
+        use std::os::unix::fs::MetadataExt;
+        let mut notes = Vec::new();
+        let entries = match fs::read_dir(self.trash_dir()) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(notes),
+            Err(e) => return Err(e),
+        };
+        for entry in entries {
+            let path = entry?.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("md") || !path.is_file() {
+                continue;
+            }
+            let Some(name) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            // Moving a file keeps its modification time but updates its
+            // status change time: that is when it was trashed.
+            let meta = fs::metadata(&path)?;
+            let trashed = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(meta.ctime().max(0) as u64);
+            let text = fs::read_to_string(&path).unwrap_or_default();
+            notes.push(TrashedNote {
+                name: name.to_owned(),
+                title: title_of(&text),
+                trashed,
+                text,
+            });
+        }
+        notes.sort_by(|a, b| b.trashed.cmp(&a.trashed));
+        Ok(notes)
+    }
+
+    /// Takes a note out of the trash; returns its id. It keeps its old id
+    /// unless a note already has it.
+    pub fn restore(&self, name: &str) -> io::Result<String> {
+        let trash = self.trash_dir();
+        let source = trash.join(format!("{name}.md"));
+        let text = fs::read_to_string(&source)?;
+        let id = free_name(name, |id| !self.path(id).exists() && !self.attachments_dir(id).exists());
+        let attachments = trash.join(ATTACHMENTS).join(name);
+        if attachments.is_dir() {
+            fs::create_dir_all(self.dir.join(ATTACHMENTS))?;
+            fs::rename(&attachments, self.attachments_dir(&id))?;
+        }
+        if id == name {
+            fs::rename(&source, self.path(&id))?;
+        } else {
+            self.save(&id, &relink(&text, name, &id))?;
+            fs::remove_file(&source)?;
+        }
+        Ok(id)
+    }
+
+    /// Deletes a note in the trash, and its attachments, for good.
+    pub fn delete_trashed(&self, name: &str) -> io::Result<()> {
+        let trash = self.trash_dir();
+        let attachments = trash.join(ATTACHMENTS).join(name);
+        if attachments.is_dir() {
+            fs::remove_dir_all(attachments)?;
+        }
+        fs::remove_file(trash.join(format!("{name}.md")))
+    }
+
+    /// Deletes every note in the trash. Other files there (Obsidian puts
+    /// what it deletes in the same folder) are left alone.
+    pub fn empty_trash(&self) -> io::Result<()> {
+        for note in self.list_trash()? {
+            self.delete_trashed(&note.name)?;
+        }
+        Ok(())
     }
 
     fn attachments_dir(&self, id: &str) -> PathBuf {
@@ -143,6 +275,43 @@ impl Store {
 }
 
 const ATTACHMENTS: &str = "attachments";
+const TRASH: &str = ".trash";
+
+/// A file in `$XDG_STATE_HOME/stickynotes/`: where things that are about
+/// this computer, not the notes, are kept (panel place, list order,
+/// notes on the desktop).
+pub fn state_file(name: &str) -> Option<PathBuf> {
+    let dir = std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))?;
+    Some(dir.join("stickynotes").join(name))
+}
+
+/// `base`, or `base_2`, `base_3`... the first one `free` accepts.
+fn free_name(base: &str, free: impl Fn(&str) -> bool) -> String {
+    let mut name = base.to_owned();
+    let mut n = 2;
+    while !free(&name) {
+        name = format!("{base}_{n}");
+        n += 1;
+    }
+    name
+}
+
+/// A note's links to its attachments folder, pointed at another one.
+fn relink(text: &str, from: &str, to: &str) -> String {
+    text.replace(&format!("{ATTACHMENTS}/{from}/"), &format!("{ATTACHMENTS}/{to}/"))
+}
+
+/// The time in an id made by [`Store::create`] (`2026-12-01_21-40-05`).
+fn created_from_id(id: &str) -> Option<SystemTime> {
+    use chrono::TimeZone;
+    let stamp = id.get(..19)?;
+    let naive = chrono::NaiveDateTime::parse_from_str(stamp, "%Y-%m-%d_%H-%M-%S").ok()?;
+    let local = chrono::Local.from_local_datetime(&naive).earliest()?;
+    Some(local.into())
+}
 
 /// `dir/name+suffix`, or `dir/name_2+suffix`... if taken.
 fn free_path(dir: &std::path::Path, name: &str, suffix: &str) -> PathBuf {
