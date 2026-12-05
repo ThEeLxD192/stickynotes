@@ -95,11 +95,21 @@ impl Drop for Server {
 /// Starts listening; `on_command` runs on the listener thread.
 pub fn serve(on_command: impl Fn(Command) + Send + 'static) -> io::Result<Server> {
     let path = socket_path();
+    // One instance at a time looks and binds: two starting together would
+    // otherwise both take a leftover socket for dead, and the second would
+    // remove the first one's. The lock goes with the file at the end.
+    let lock = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path.with_extension("lock"))?;
+    rustix::fs::flock(&lock, rustix::fs::FlockOperation::LockExclusive)?;
     // A socket file nobody answers on is left over from a crash.
     if path.exists() && UnixStream::connect(&path).is_err() {
         std::fs::remove_file(&path)?;
     }
     let listener = UnixListener::bind(&path)?;
+    drop(lock);
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(stream) = stream else { continue };
@@ -140,5 +150,20 @@ mod tests {
         }
         assert_eq!(Command::parse("open "), None);
         assert_eq!(Command::parse("borrar todo"), None);
+    }
+
+    #[test]
+    fn a_second_instance_finds_the_first() {
+        let path = std::env::temp_dir().join(format!("stickynotes-ipc-test-{}.sock", std::process::id()));
+        // SAFETY: the only test that reads this variable.
+        unsafe { std::env::set_var("STICKYNOTES_SOCKET", &path) };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let server = super::serve(move |c| tx.send(c).unwrap()).unwrap();
+        let second = super::serve(|_| {});
+        assert_eq!(second.err().map(|e| e.kind()), Some(std::io::ErrorKind::AddrInUse));
+        assert!(super::send(&Command::New), "the first one answers");
+        assert_eq!(rx.recv().unwrap(), Command::New);
+        drop(server);
+        let _ = std::fs::remove_file(path.with_extension("lock"));
     }
 }

@@ -197,6 +197,18 @@ impl NotesApp {
         }
     }
 
+    /// Saves before the panel closes; edits a conflict keeps off the file
+    /// go to a note of their own (see [`Session::set_aside`]).
+    pub fn close_now(&mut self) {
+        self.save_now();
+        let (Some(store), Some(session)) = (&self.store, &mut self.session) else { return };
+        match session.set_aside(store) {
+            Ok(Some(id)) => log::warn!("versión en conflicto guardada aparte en la nota {id}"),
+            Ok(None) => {}
+            Err(e) => log::error!("{e}"),
+        }
+    }
+
     /// The open note was written: the list and other views follow.
     fn saved(&mut self) {
         let Some(session) = &self.session else { return };

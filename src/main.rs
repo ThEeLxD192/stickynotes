@@ -238,7 +238,7 @@ impl Shell {
 
     fn close_panel(&mut self) {
         if let Some(mut view) = self.panel.take() {
-            view.content.save_now();
+            view.content.close_now();
             let requests = view.content.take_requests();
             drop(view);
             self.handle_requests(Origin::Panel, requests);
@@ -284,7 +284,7 @@ impl Shell {
             log::debug!("hiding desktop note {id}");
             let mut view = self.notes.remove(index);
             if save {
-                view.content.save_now();
+                view.content.close_now();
             }
             let requests = view.content.take_requests();
             drop(view);
@@ -431,22 +431,23 @@ impl Shell {
                         self.desktop.save();
                     }
                 }
-                WaylandEvent::OutputCreated(output) | WaylandEvent::OutputUpdated(output) => {
-                    // A note's own monitor is back: move the note home.
-                    if let Some(name) = self.output_name(output) {
-                        let home: Vec<String> = self
-                            .notes
-                            .iter()
-                            .filter(|v| v.fallback)
-                            .filter(|v| self.desktop.get(v.content.id()).and_then(|e| e.output.as_deref()) == Some(name.as_str()))
-                            .map(|v| v.content.id().to_owned())
-                            .collect();
-                        for id in home {
-                            self.hide_note(&id, true);
-                            show_again = true;
+                WaylandEvent::OutputUpdated(output) => {
+                    // Its size or scale may be new: what is on it measures
+                    // the free area again (desktop notes about to go home
+                    // are put up anew below anyway).
+                    if let Some(panel) = &mut self.panel
+                        && panel.surface.is_on(output)
+                    {
+                        panel.place.remeasure();
+                    }
+                    for view in &mut self.notes {
+                        if view.surface.is_on(output) && !view.fallback {
+                            view.place.remeasure();
                         }
                     }
+                    self.move_notes_home(output, &mut show_again);
                 }
+                WaylandEvent::OutputCreated(output) => self.move_notes_home(output, &mut show_again),
                 _ => {}
             }
         }
@@ -461,6 +462,23 @@ impl Shell {
             self.show_missing_notes();
         }
         self.show_desktop_when_ready();
+    }
+
+    /// Desktop notes shown elsewhere because `output` was gone: it is back
+    /// (or got its name), so they go home.
+    fn move_notes_home(&mut self, output: &WlOutput, show_again: &mut bool) {
+        let Some(name) = self.output_name(output) else { return };
+        let home: Vec<String> = self
+            .notes
+            .iter()
+            .filter(|v| v.fallback)
+            .filter(|v| self.desktop.get(v.content.id()).and_then(|e| e.output.as_deref()) == Some(name.as_str()))
+            .map(|v| v.content.id().to_owned())
+            .collect();
+        for id in home {
+            self.hide_note(&id, true);
+            *show_again = true;
+        }
     }
 
     /// Whether this configure of `layer` was the first one, which only
@@ -514,13 +532,13 @@ impl Shell {
         }
     }
 
-    /// Saves every open note.
+    /// Saves every open note, before leaving.
     fn save_all(&mut self) {
         if let Some(panel) = &mut self.panel {
-            panel.content.save_now();
+            panel.content.close_now();
         }
         for view in &mut self.notes {
-            view.content.save_now();
+            view.content.close_now();
         }
     }
 }
@@ -644,18 +662,31 @@ fn main() {
         let _ = signal_tx.send(LoopEvent::Command(Command::Quit));
     });
     let wayland_tx = tx.clone();
-    let mut app = Application::new(move |token| {
-        let _ = wayland_tx.send(LoopEvent::Wayland(token));
-    });
+    // Before connecting to Wayland: if another instance started at the same
+    // moment and got the socket first, the command goes to it.
     let server = match ipc::serve(move |command| {
         let _ = tx.send(LoopEvent::Command(command));
     }) {
         Ok(server) => Some(server),
+        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+            // Its socket is up; give it a moment to answer.
+            for _ in 0..20 {
+                if ipc::send(&command) {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            log::warn!("otra instancia tiene el socket pero no responde: sigo sin él");
+            None
+        }
         Err(e) => {
             log::warn!("no single-instance socket: {e}");
             None
         }
     };
+    let mut app = Application::new(move |token| {
+        let _ = wayland_tx.send(LoopEvent::Wayland(token));
+    });
     app.run_dispatcher();
 
     let mut shell = Shell {

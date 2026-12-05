@@ -118,6 +118,11 @@ impl<T: Into<Kind> + Clone> EguiSurfaceState<T> {
         &self.egui_context
     }
 
+    /// Whether the surface is (partly) on `output`.
+    pub fn is_on(&self, output: &WlOutput) -> bool {
+        self.outputs.contains(output)
+    }
+
     /// Whether `surface` is the one this state draws.
     pub fn is_surface(&self, surface: &WlSurface) -> bool {
         surface.id() == self.wl_surface().id()

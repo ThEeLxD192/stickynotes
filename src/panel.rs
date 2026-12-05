@@ -169,6 +169,22 @@ impl Panel {
     }
 
     /// A move or resize ended; returns where the surface is now, to keep.
+    /// The monitor changed (resolution, scale, reserved bars): measures its
+    /// free area again, as on the first configure, and keeps the panel
+    /// where it was, as far as it still fits.
+    pub fn remeasure(&mut self) {
+        if self.area.is_none() {
+            // Not measured yet: the first configure will.
+            return;
+        }
+        self.area = None;
+        self.saved = Some(self.geometry);
+        self.layer.set_anchor(Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT);
+        self.layer.set_margin(0, 0, 0, 0);
+        self.layer.set_size(0, 0);
+        self.layer.commit();
+    }
+
     pub fn drag_ended(&mut self) -> Geometry {
         self.remainder = (0.0, 0.0);
         self.geometry

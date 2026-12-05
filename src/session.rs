@@ -17,6 +17,9 @@ use std::time::Instant;
 /// Time without typing before the note is written to disk.
 pub const AUTOSAVE_AFTER: Duration = Duration::from_millis(800);
 
+/// The line under a version set aside on closing (see [`Session::set_aside`]).
+const SET_ASIDE_NOTE: &str = "\n> Versión guardada aparte al cerrar: la nota cambió o se borró fuera de la app mientras la editabas.\n";
+
 /// Longest wait, on closing, for images still being pasted.
 const PASTE_WAIT: Duration = Duration::from_secs(3);
 
@@ -156,6 +159,27 @@ impl Session {
         DiskChange::Reloaded
     }
 
+    /// The note is about to close (the panel, the app, the session) with a
+    /// conflict unresolved: the editor's text can't go over the file, and
+    /// closing would lose it. It goes to a new note instead, with a line
+    /// saying why. Returns that note's id.
+    pub fn set_aside(&mut self, store: &Store) -> Result<Option<String>, String> {
+        if self.conflict.is_none() || !self.is_dirty() {
+            return Ok(None);
+        }
+        let mut text = self.editor.doc.to_markdown();
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(SET_ASIDE_NOTE);
+        let id = store.create().and_then(|id| store.save(&id, &text).map(|()| id));
+        let id = id.map_err(|e| format!("No se pudo guardar aparte la versión en conflicto: {e}"))?;
+        // Kept: nothing left to lose here.
+        self.conflict = None;
+        self.dirty_since = None;
+        Ok(Some(id))
+    }
+
     /// Ends a conflict keeping the text in the editor: it is written over
     /// the file (or recreates it).
     pub fn keep_mine(&mut self, store: &Store) -> Result<(), String> {
@@ -268,6 +292,27 @@ mod tests {
         s.keep_mine(&store).unwrap();
         assert_eq!(store.load("n").unwrap(), "mío");
         assert_eq!(s.conflict, None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn closing_with_a_conflict_sets_the_edits_aside() {
+        let (store, dir) = scratch("aside");
+        store.save("n", "uno").unwrap();
+        let mut s = Session::open(&store, "n").unwrap();
+        s.editor.doc.blocks[0] = crate::doc::Block::Text { uid: 1, text: "mío".into(), implicit: false };
+        s.changed();
+        write_elsewhere(&dir, "n", "de otro");
+        assert_eq!(s.save(&store), Ok(false));
+
+        let aside = s.set_aside(&store).unwrap().expect("a new note");
+        assert_eq!(store.load("n").unwrap(), "de otro", "the other change stays");
+        let text = store.load(&aside).unwrap();
+        assert!(text.starts_with("mío\n\n> Versión guardada aparte"), "{text}");
+        assert_eq!(s.set_aside(&store), Ok(None), "only once");
+        // Nothing unsaved, or no conflict: nothing set aside.
+        let mut clean = Session::open(&store, "n").unwrap();
+        assert_eq!(clean.set_aside(&store), Ok(None));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

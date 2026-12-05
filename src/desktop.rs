@@ -258,6 +258,18 @@ impl DesktopNote {
         }
     }
 
+    /// Saves before the note's surface goes; edits a conflict keeps off the
+    /// file go to a note of their own (see [`Session::set_aside`]).
+    pub fn close_now(&mut self) {
+        self.save_now();
+        let (Some(store), Some(session)) = (&self.store, &mut self.session) else { return };
+        match session.set_aside(store) {
+            Ok(Some(id)) => log::warn!("versión en conflicto guardada aparte en la nota {id}"),
+            Ok(None) => {}
+            Err(e) => log::error!("{e}"),
+        }
+    }
+
     /// Another view wrote this note: reread it.
     pub fn note_saved_elsewhere(&mut self) {
         if let (Some(store), Some(session)) = (&self.store, &mut self.session) {

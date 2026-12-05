@@ -178,9 +178,24 @@ fn run(
         if flags.contains(inotify::ReadFlags::QUEUE_OVERFLOW) {
             relevant = true;
         } else if wd == notes_wd || folders.contains_key(&wd) {
+            let moved_out = flags.contains(inotify::ReadFlags::ISDIR)
+                && flags.contains(inotify::ReadFlags::MOVED_FROM)
+                && name.is_some_and(|n| !is_hidden(n));
             if flags.contains(inotify::ReadFlags::IGNORED) {
                 // A folder went away: no more events from it.
                 folders.remove(&wd);
+            } else if moved_out && let Some(name) = name {
+                // A folder moved away: its watches (and its subfolders')
+                // would go on with the old paths. Dropped; if it moved
+                // within the notes folder, its arrival watches it anew.
+                let dir = if wd == notes_wd { notes.to_owned() } else { folders[&wd].clone() };
+                let gone = dir.join(name);
+                let stale: Vec<i32> = folders.iter().filter(|(_, p)| p.starts_with(&gone)).map(|(w, _)| *w).collect();
+                for stale in stale {
+                    let _ = inotify::remove_watch(fd, stale);
+                    folders.remove(&stale);
+                }
+                relevant = true;
             } else if new_folder && let Some(name) = name {
                 let dir = if wd == notes_wd { notes.to_owned() } else { folders[&wd].clone() };
                 // A folder made or moved in: watch it (and what it holds).
