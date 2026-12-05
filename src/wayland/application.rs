@@ -155,11 +155,11 @@ impl WaylandEvent {
             WaylandEvent::TransformChanged(s) => Some(s),
             WaylandEvent::SurfaceEnteredOutput(s, _) => Some(s),
             WaylandEvent::SurfaceLeftOutput(s, _) => Some(s),
-            WaylandEvent::WindowConfigure(w, _) => Some(&w.wl_surface()),
-            WaylandEvent::LayerShellConfigure(layer, _) => Some(&layer.wl_surface()),
-            WaylandEvent::LayerShellClosed(layer) => Some(&layer.wl_surface()),
-            WaylandEvent::PopupConfigure(popup, _) => Some(&popup.wl_surface()),
-            WaylandEvent::PopupDone(popup) => Some(&popup.wl_surface()),
+            WaylandEvent::WindowConfigure(w, _) => Some(w.wl_surface()),
+            WaylandEvent::LayerShellConfigure(layer, _) => Some(layer.wl_surface()),
+            WaylandEvent::LayerShellClosed(layer) => Some(layer.wl_surface()),
+            WaylandEvent::PopupConfigure(popup, _) => Some(popup.wl_surface()),
+            WaylandEvent::PopupDone(popup) => Some(popup.wl_surface()),
             WaylandEvent::KeyboardEnter(s, _, _) => Some(s),
             WaylandEvent::KeyboardLeave(s) => Some(s),
             WaylandEvent::PointerEvent((s, _, _)) => Some(s),
@@ -369,7 +369,7 @@ impl Application {
         // 1. External events emitted via WaylandEventEmitter (they don't need to
         //    trigger dispatching)
         // 2. Events coming from Wayland connection
-        if !token.from_wayland() || self.is_disconnected() {
+        if !token.is_from_wayland() || self.is_disconnected() {
             self.wayland_events.lock().unwrap().drain(..).collect()
         } else {
             if let Some(mut dispatcher) = self.dispatcher.take() {
@@ -398,7 +398,7 @@ impl DispatchToken {
     }
 
     /// Check if the dispatch is from Wayland connection
-    fn from_wayland(&self) -> bool {
+    fn is_from_wayland(&self) -> bool {
         self.0
     }
 }
@@ -817,7 +817,7 @@ impl KeyboardHandler for Application {
         _raw_modifiers: smithay_client_toolkit::seat::keyboard::RawModifiers,
         _layout: u32,
     ) {
-        self.push_wayland_event(WaylandEvent::ModifiersChanged(modifiers.clone()));
+        self.push_wayland_event(WaylandEvent::ModifiersChanged(modifiers));
     }
 
     fn repeat_key(
@@ -858,17 +858,15 @@ impl SeatHandler for Application {
                     trace!("[MAIN] Failed to create wl_keyboard: {:?}", e);
                 }
             }
-            if self.text_input.is_none() {
-                if let Some(manager) = self.text_input_manager.as_ref() {
-                    if let Ok(manager) = manager.get() {
+            if self.text_input.is_none()
+                && let Some(manager) = self.text_input_manager.as_ref()
+                    && let Ok(manager) = manager.get() {
                         self.text_input = Some(manager.get_text_input(&seat, qh, ()));
                         trace!("[MAIN] Created zwp_text_input_v3");
                     }
-                }
-            }
         }
         if capability == Capability::Pointer {
-            let pointer = self.seat_state.get_pointer(&qh, &seat);
+            let pointer = self.seat_state.get_pointer(qh, &seat);
             trace!("[MAIN] Creating themed pointer");
             if self.relative_pointer.is_none()
                 && let Ok(pointer) = &pointer

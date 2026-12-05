@@ -137,7 +137,7 @@ impl Store {
             note.refold();
             notes.push(note);
         }
-        notes.sort_by(|a, b| b.modified.cmp(&a.modified));
+        notes.sort_by_key(|n| std::cmp::Reverse(n.modified));
         Ok(notes)
     }
 
@@ -253,7 +253,7 @@ impl Store {
                 text,
             });
         }
-        notes.sort_by(|a, b| b.trashed.cmp(&a.trashed));
+        notes.sort_by_key(|n| std::cmp::Reverse(n.trashed));
         Ok(notes)
     }
 

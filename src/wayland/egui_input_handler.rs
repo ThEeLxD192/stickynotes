@@ -168,11 +168,10 @@ impl WaylandToEguiInput {
             if is_repeat && text.is_none() {
                 text = self.last_key_utf8.clone();
             }
-            if let Some(text) = text {
-                if !text.chars().any(|c| c.is_control()) {
+            if let Some(text) = text
+                && !text.chars().any(|c| c.is_control()) {
                     self.events.push(Event::Text(text.clone()));
                 }
-            }
         }
 
         if event.utf8.is_some() {

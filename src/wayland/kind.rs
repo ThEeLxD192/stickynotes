@@ -1,4 +1,4 @@
-///! View manager for different kinds of surfaces
+//! View manager for different kinds of surfaces
 use smithay_client_toolkit::shell::WaylandSurface;
 use smithay_client_toolkit::shell::wlr_layer::LayerSurface;
 use smithay_client_toolkit::shell::xdg::popup::Popup;

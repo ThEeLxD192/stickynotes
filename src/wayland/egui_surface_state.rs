@@ -153,7 +153,7 @@ impl<T: Into<Kind> + Clone> EguiSurfaceState<T> {
         self.width = width.max(1);
         self.height = height.max(1);
         self.input_state.set_screen_size(self.width, self.height);
-        self.suspended = window_state.map_or(false, |state| state.contains(WindowState::SUSPENDED));
+        self.suspended = window_state.is_some_and(|state| state.contains(WindowState::SUSPENDED));
 
         if self.suspended && !was_suspended {
             // Surface just got suspended — destroy the WGPU surface to free GPU
@@ -341,14 +341,14 @@ impl<T: Into<Kind> + Clone> EguiSurfaceState<T> {
         let new_ime = self
             .last_fulloutput
             .as_ref()
-            .and_then(|o| o.platform_output.ime.clone());
+            .and_then(|o| o.platform_output.ime);
 
         if new_ime != self.last_ime_output {
             trace!(
                 "[IME] IME output changed: {:?} -> {:?}",
                 self.last_ime_output, new_ime
             );
-            self.last_ime_output = new_ime.clone();
+            self.last_ime_output = new_ime;
 
             match new_ime {
                 Some(ime) => {
@@ -389,12 +389,12 @@ impl<T: Into<Kind> + Clone> EguiSurfaceState<T> {
     /// as most of the time it could be zero.
     pub fn get_fps(&self) -> f32 {
         if let Some((prev_frame, next_frame)) = &self.frame_timings {
-            let frame_time = next_frame.duration_since(prev_frame.clone()).as_secs_f32();
+            let frame_time = next_frame.duration_since(*prev_frame).as_secs_f32();
             if frame_time > 0.0 {
                 return 1.0 / frame_time;
             }
         }
-        return 0.0;
+        0.0
     }
 
     /// Handle Wayland events and update surfaces accordingly
@@ -406,11 +406,10 @@ impl<T: Into<Kind> + Clone> EguiSurfaceState<T> {
         ui: &mut impl FnMut(&mut egui::Ui),
     ) {
         for event in events {
-            if let Some(surface) = event.get_wl_surface() {
-                if surface.id() != self.wl_surface().id() {
+            if let Some(surface) = event.get_wl_surface()
+                && surface.id() != self.wl_surface().id() {
                     continue;
                 }
-            }
             match event {
                 WaylandEvent::WindowConfigure(_, configure) => {
                     let width = configure
@@ -471,7 +470,7 @@ impl<T: Into<Kind> + Clone> EguiSurfaceState<T> {
                 WaylandEvent::PointerEvent((surface, position, event_kind)) => {
                     self.handle_pointer_event(&PointerEvent {
                         surface: surface.clone(),
-                        position: position.clone(),
+                        position: *position,
                         kind: event_kind.clone(),
                     });
                     match event_kind {
@@ -661,7 +660,7 @@ impl<T: Into<Kind> + Clone> OptionEguiSurfaceStateExt<T> for Option<EguiSurfaceS
         app: &mut Application,
         events: &[WaylandEvent],
         ui: &mut impl FnMut(&mut egui::Ui),
-    ) -> () {
+    ) {
         if let Some(surface_state) = self {
             surface_state.handle_events(app, events, ui);
         }

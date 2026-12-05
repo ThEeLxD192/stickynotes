@@ -122,7 +122,7 @@ pub fn save(
     let mut pixels = Vec::with_capacity((width * height * 4) as usize);
     for y in 0..height {
         let start = (y * row) as usize;
-        for px in data[start..start + (width * 4) as usize].chunks_exact(4) {
+        for px in data[start..start + (width * 4) as usize].as_chunks::<4>().0 {
             // egui draws premultiplied alpha; PNG wants it straight.
             let a = px[3];
             let un = |c: u8| if a == 0 { 0 } else { ((c as u32 * 255 + a as u32 / 2) / a as u32).min(255) as u8 };
