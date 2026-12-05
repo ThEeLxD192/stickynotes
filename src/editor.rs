@@ -240,11 +240,18 @@ impl Editor {
         for action in std::mem::take(&mut self.pending) {
             match action {
                 BarAction::Undo | BarAction::Redo => {
-                    let snapshot = if action == BarAction::Undo { self.history.undo() } else { self.history.redo() };
-                    if let Some(snapshot) = snapshot.cloned() {
+                    let undo = action == BarAction::Undo;
+                    let step = if undo { self.history.undo() } else { self.history.redo() };
+                    if let Some((snapshot, external)) = step.map(|(s, e)| (s.clone(), e)) {
                         self.restore(&ctx, snapshot);
                         out.changed = true;
                         restored = true;
+                        if external && undo {
+                            // Saved over the file: say so, it may surprise.
+                            out.error = Some(
+                                "Deshiciste un cambio que llegó de fuera de la app; Ctrl+Shift+Z lo rehace.".to_owned(),
+                            );
+                        }
                     }
                 }
                 BarAction::Format(f) => {
@@ -507,7 +514,11 @@ impl Editor {
                 caret: snapshot_caret,
                 selected_image: self.selected_image,
             };
-            self.history.record(now, if structural { None } else { group });
+            if replaced && !out.changed {
+                self.history.record_external(now);
+            } else {
+                self.history.record(now, if structural { None } else { group });
+            }
         } else {
             self.history.moved(snapshot_caret, self.selected_image);
         }
@@ -584,7 +595,11 @@ impl Editor {
         if !pasted {
             return;
         }
-        let Some(paste) = clipboard::image_paste() else {
+        // What else the clipboard holds came with the text (see wayland).
+        let Some(paste) = crate::wayland::take_pasted(ctx)
+            .filter(|p| !p.plain)
+            .and_then(|p| clipboard::image_paste(&p.types, p.uri_list.as_deref()))
+        else {
             return;
         };
         ctx.input_mut(|i| i.events.retain(|e| !matches!(e, Event::Paste(_))));
@@ -1316,6 +1331,7 @@ mod tests {
         assert_eq!(h.markdown(), "de otro lado");
         let out = h.key_with(Modifiers::COMMAND, Key::Z);
         assert!(out.changed, "going back is an edit, saved over the file");
+        assert!(out.error.is_some_and(|e| e.contains("de fuera")), "and it says so");
         assert_eq!(h.markdown(), "mío");
     }
 
@@ -1351,6 +1367,32 @@ mod tests {
         drop(tx);
         let out = h.frame(vec![]);
         assert!(out.error.is_some());
+    }
+
+    #[test]
+    fn copied_image_files_paste_as_images_and_ctrl_shift_v_as_text() {
+        let mut h = Harness::new("paste-files", "antes");
+        let source = h.dir.join("foto.png");
+        image::RgbaImage::from_pixel(4, 3, image::Rgba([1, 2, 3, 255])).save(&source).unwrap();
+        let path = source.display().to_string();
+        let pasted = |plain| crate::wayland::Pasted {
+            text: path.clone(),
+            types: vec!["text/uri-list".into(), "text/plain".into()],
+            uri_list: Some(format!("file://{path}\n")),
+            plain,
+        };
+
+        crate::wayland::remember_pasted(&h.ctx, pasted(false));
+        let out = h.frame(vec![Event::Paste(path.clone())]);
+        assert!(out.changed);
+        assert_eq!(h.markdown(), "antes\n![](attachments/nota/foto.png)");
+
+        // Ctrl+Shift+V: the path, as text.
+        h.editor.focus(h.editor.doc.blocks[0].uid(), usize::MAX);
+        h.frame(vec![]);
+        crate::wayland::remember_pasted(&h.ctx, pasted(true));
+        h.frame(vec![Event::Paste(path.clone())]);
+        assert_eq!(h.markdown(), format!("antes{path}\n![](attachments/nota/foto.png)"));
     }
 
     #[test]

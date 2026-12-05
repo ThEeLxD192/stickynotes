@@ -65,7 +65,12 @@ ventanas siguen usables (por ejemplo, para arrastrar imágenes desde Dolphin).
 Solo hay una instancia: si ya está corriendo (con el panel o solo con notas en
 el escritorio), los comandos le llegan por `$XDG_RUNTIME_DIR/stickynotes.sock` (o
 `$STICKYNOTES_SOCKET`). Así lo usa la barra de Quickshell (píldora de notas, y
-`qs ipc call notes toggle` para un atajo).
+`qs ipc call notes toggle` para un atajo). Junto al socket queda
+`stickynotes.lock`: con él, dos `stickynotes` lanzados en el mismo instante no
+quedan abiertos los dos; el segundo le pasa su comando al primero.
+
+Si cambia la resolución, la escala o las barras de un monitor, el panel y las
+notas del escritorio se acomodan a él, y al volver vuelven a donde estaban.
 
 `stickynotes --snapshot archivo.png` dibuja el panel fuera de pantalla y lo
 guarda, para revisar cómo se ve sin abrirlo (`--snapshot-note <id>
@@ -77,8 +82,8 @@ archivo.png`, una nota del escritorio).
   mayúsculas ni acentos ("cancion" encuentra "Canción"); si coincide el
   texto, muestra la línea. `Esc` lo vacía.
 - El botón de flechas ordena por última edición, creación o título.
-- Clic derecho en una nota: fijarla arriba, ponerla en el escritorio o
-  moverla a la papelera.
+- Clic derecho en una nota: fijarla arriba, ponerla en el escritorio, ver
+  sus versiones anteriores o moverla a la papelera.
 - "Papelera", abajo: las notas borradas, con su texto; se restauran (con sus
   imágenes) o se eliminan para siempre, una o todas. Al borrar una nota, el
   panel ofrece "Deshacer" unos segundos.
@@ -121,7 +126,9 @@ redimensionadas o quitadas. Lo escrito de corrido cuenta como un paso.
 Imágenes:
 
 - `Ctrl+V` con una imagen copiada (captura, navegador) o con imágenes
-  copiadas en el gestor de archivos la pega donde está el cursor.
+  copiadas en el gestor de archivos la pega donde está el cursor (si tarda
+  en llegar, donde estaba al pulsar `Ctrl+V`). `Ctrl+Shift+V` pega siempre
+  como texto (con archivos copiados, sus rutas).
 - Arrastrar imágenes desde el gestor de archivos las suelta donde apunta el
   cursor del ratón.
 - Arrastrar una imagen la mueve a otro lugar de la nota.
@@ -166,7 +173,10 @@ Si una nota se edita en otro lado (Obsidian, git, Syncthing, o la misma nota
 abierta en el panel y en el escritorio), la app lo nota en un par de segundos
 y muestra el texto nuevo. Si también tenías cambios sin guardar, no
 sobrescribe nada: deja de guardar y pregunta si quedarte con tu versión o
-cargar la del disco (la recarga también se puede deshacer).
+cargar la del disco (la recarga también se puede deshacer, y la app avisa al
+hacerlo). Mientras no eliges, no se puede abrir otra nota; si la app se
+cierra antes (al salir, al apagar), tu versión se guarda como una nota nueva,
+con una línea al final que lo explica.
 
 ## Dónde quedan las notas
 
@@ -176,6 +186,13 @@ abrir como vault de Obsidian o sincronizar con Syncthing o git. Las imágenes
 se copian a `notes/attachments/<id>/` y la nota las enlaza con
 `![](attachments/<id>/archivo.png)`. Las notas borradas (con sus imágenes) van
 a `notes/.trash/`, con los enlaces ajustados para que también se vean ahí.
+
+Versiones anteriores: antes de que una nota cambie, su texto en disco se
+guarda en `notes/.history/<id>/<fecha>.md`, como mucho una vez cada 10
+minutos y hasta 30 por nota (se borran las más viejas). Clic derecho en la
+nota → "Versiones anteriores…" abre esa carpeta. Al eliminar una nota para
+siempre se borran también sus versiones. Como `.trash`, Obsidian no la
+muestra.
 
 Lo que es de este equipo y no de las notas queda en
 `$XDG_STATE_HOME/stickynotes/`: `panel.json` (lugar del panel), `list.json`

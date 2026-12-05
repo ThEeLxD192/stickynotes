@@ -105,15 +105,18 @@ impl Store {
             previous.iter().map(|n| (n.id.as_str(), n)).collect();
         let mut notes = Vec::new();
         for entry in fs::read_dir(&self.dir)? {
-            let entry = entry?;
+            // One note that can't be read (deleted right now by a sync tool)
+            // is left out, not the whole list.
+            let Ok(entry) = entry else { continue };
             let path = entry.path();
             if path.extension().and_then(|e| e.to_str()) != Some("md") {
                 continue;
             }
-            let Some(id) = path.file_stem().and_then(|s| s.to_str()) else {
+            // Hidden files are not notes (as in Obsidian).
+            let Some(id) = path.file_stem().and_then(|s| s.to_str()).filter(|id| !id.starts_with('.')) else {
                 continue;
             };
-            let meta = entry.metadata()?;
+            let Ok(meta) = entry.metadata() else { continue };
             let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
             let len = meta.len();
             if let Some(known) = previous.get(id)
@@ -160,9 +163,18 @@ impl Store {
         fs::metadata(&self.dir).ok()?.modified().ok()
     }
 
+    /// Writes the note, keeping now and then the text it replaces (see
+    /// [`Store::keep_version`]).
+    pub fn save(&self, id: &str, text: &str) -> io::Result<()> {
+        if let Err(e) = self.keep_version(id, text) {
+            log::warn!("no se pudo guardar una versión anterior de {id}: {e}");
+        }
+        self.write(id, text)
+    }
+
     /// Writes through a temporary file and a rename, so a crash mid-write
     /// never leaves a half-written note.
-    pub fn save(&self, id: &str, text: &str) -> io::Result<()> {
+    fn write(&self, id: &str, text: &str) -> io::Result<()> {
         let tmp = self.dir.join(format!(".{id}.md.tmp"));
         let result = (|| {
             let mut file = fs::File::create(&tmp)?;
@@ -176,6 +188,42 @@ impl Store {
             let _ = fs::remove_file(&tmp);
         }
         result
+    }
+
+    /// Where the earlier versions of a note are kept: `.history/<id>/`, one
+    /// file per version, named after when it was written. Hidden, like
+    /// `.trash`: Obsidian and the note list leave it alone.
+    pub fn history_dir(&self, id: &str) -> PathBuf {
+        self.dir.join(HISTORY).join(id)
+    }
+
+    /// Before the note becomes `new`: keeps the text on disk as a version
+    /// if the last one kept is older than [`VERSION_EVERY`] (autosave
+    /// writes every pause, and each would be a version), and drops the
+    /// oldest past [`VERSIONS_KEPT`].
+    fn keep_version(&self, id: &str, new: &str) -> io::Result<()> {
+        let current = self.path(id);
+        let old = match fs::read(&current) {
+            Ok(old) if !old.is_empty() && old != new.as_bytes() => old,
+            _ => return Ok(()),
+        };
+        let dir = self.history_dir(id);
+        let mut versions = versions_in(&dir);
+        if let Some(last) = versions.last() {
+            let age = fs::metadata(last)?.modified()?.elapsed().unwrap_or_default();
+            if age < VERSION_EVERY || fs::read(last)? == old {
+                return Ok(());
+            }
+        }
+        fs::create_dir_all(&dir)?;
+        let written: chrono::DateTime<chrono::Local> = fs::metadata(&current)?.modified()?.into();
+        let target = free_path(&dir, &written.format("%Y-%m-%d_%H-%M-%S").to_string(), ".md");
+        fs::write(&target, &old)?;
+        versions.push(target);
+        while versions.len() > VERSIONS_KEPT {
+            fs::remove_file(versions.remove(0))?;
+        }
+        Ok(())
     }
 
     /// Creates an empty note and returns its id (its creation time).
@@ -209,17 +257,28 @@ impl Store {
             !trash.join(format!("{name}.md")).exists() && !trash_attachments.join(name).exists()
         });
         let attachments = self.attachments_dir(id);
-        if attachments.is_dir() {
+        let moved_attachments = attachments.is_dir();
+        if moved_attachments {
             fs::create_dir_all(&trash_attachments)?;
             fs::rename(&attachments, trash_attachments.join(&name))?;
         }
         let target = trash.join(format!("{name}.md"));
-        if name == id {
-            fs::rename(self.path(id), target)?;
+        let moved = if name == id {
+            fs::rename(self.path(id), &target)
         } else {
-            let text = fs::read_to_string(self.path(id))?;
-            fs::write(&target, relink(&text, id, &name))?;
-            fs::remove_file(self.path(id))?;
+            fs::read_to_string(self.path(id))
+                .and_then(|text| fs::write(&target, relink(&text, id, &name)))
+                .and_then(|()| fs::remove_file(self.path(id)))
+        };
+        if let Err(e) = moved {
+            // All or nothing: the note stays, with its images.
+            if name != id {
+                let _ = fs::remove_file(&target);
+            }
+            if moved_attachments {
+                let _ = fs::rename(trash_attachments.join(&name), &attachments);
+            }
+            return Err(e);
         }
         Ok(name)
     }
@@ -234,7 +293,8 @@ impl Store {
             Err(e) => return Err(e),
         };
         for entry in entries {
-            let path = entry?.path();
+            let Ok(entry) = entry else { continue };
+            let path = entry.path();
             if path.extension().and_then(|e| e.to_str()) != Some("md") || !path.is_file() {
                 continue;
             }
@@ -243,7 +303,7 @@ impl Store {
             };
             // Moving a file keeps its modification time but updates its
             // status change time: that is when it was trashed.
-            let meta = fs::metadata(&path)?;
+            let Ok(meta) = fs::metadata(&path) else { continue };
             let trashed = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(meta.ctime().max(0) as u64);
             let text = fs::read_to_string(&path).unwrap_or_default();
             notes.push(TrashedNote {
@@ -265,15 +325,25 @@ impl Store {
         let text = fs::read_to_string(&source)?;
         let id = free_name(name, |id| !self.path(id).exists() && !self.attachments_dir(id).exists());
         let attachments = trash.join(ATTACHMENTS).join(name);
-        if attachments.is_dir() {
+        let moved_attachments = attachments.is_dir();
+        if moved_attachments {
             fs::create_dir_all(self.dir.join(ATTACHMENTS))?;
             fs::rename(&attachments, self.attachments_dir(&id))?;
         }
-        if id == name {
-            fs::rename(&source, self.path(&id))?;
+        let moved = if id == name {
+            fs::rename(&source, self.path(&id))
         } else {
-            self.save(&id, &relink(&text, name, &id))?;
-            fs::remove_file(&source)?;
+            self.write(&id, &relink(&text, name, &id)).and_then(|()| fs::remove_file(&source))
+        };
+        if let Err(e) = moved {
+            // All or nothing: the note stays in the trash, with its images.
+            if id != name && source.exists() {
+                let _ = fs::remove_file(self.path(&id));
+            }
+            if moved_attachments {
+                let _ = fs::rename(self.attachments_dir(&id), &attachments);
+            }
+            return Err(e);
         }
         Ok(id)
     }
@@ -285,7 +355,14 @@ impl Store {
         if attachments.is_dir() {
             fs::remove_dir_all(attachments)?;
         }
-        fs::remove_file(trash.join(format!("{name}.md")))
+        fs::remove_file(trash.join(format!("{name}.md")))?;
+        // Its earlier versions go too (the name in the trash is its id,
+        // unless another note took that id meanwhile).
+        let history = self.history_dir(name);
+        if history.is_dir() && !self.path(name).exists() {
+            fs::remove_dir_all(history)?;
+        }
+        Ok(())
     }
 
     /// Deletes every note in the trash. Other files there (Obsidian puts
@@ -359,6 +436,20 @@ impl Store {
 
 const ATTACHMENTS: &str = "attachments";
 const TRASH: &str = ".trash";
+const HISTORY: &str = ".history";
+/// A note's text is kept as a version at most this often.
+const VERSION_EVERY: Duration = Duration::from_secs(10 * 60);
+/// Versions kept per note; older ones are deleted.
+const VERSIONS_KEPT: usize = 30;
+
+/// The versions in a history folder, oldest first.
+fn versions_in(dir: &std::path::Path) -> Vec<PathBuf> {
+    let mut versions: Vec<PathBuf> = fs::read_dir(dir)
+        .map(|entries| entries.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "md")).collect())
+        .unwrap_or_default();
+    versions.sort();
+    versions
+}
 
 /// A file in `$XDG_STATE_HOME/stickynotes/`: where things that are about
 /// this computer, not the notes, are kept (panel place, list order,
@@ -579,6 +670,43 @@ mod tests {
         assert_eq!(store.resolve("attachments/x/sub/foto.png"), dir.join("attachments/x/sub/foto.png"));
         std::fs::write(dir.join("foto.png"), "d").unwrap();
         assert_eq!(store.resolve("foto.png"), dir.join("attachments/x/foto.png"), "remembered");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn earlier_versions_are_kept_now_and_then() {
+        let (store, dir) = scratch_store("versions");
+        store.save("n", "uno").unwrap();
+        assert!(!store.history_dir("n").exists(), "a new note has nothing earlier");
+        store.save("n", "dos").unwrap();
+        store.save("n", "tres").unwrap();
+        let versions = super::versions_in(&store.history_dir("n"));
+        assert_eq!(versions.len(), 1, "autosave doesn't make a version each time");
+        assert_eq!(std::fs::read_to_string(&versions[0]).unwrap(), "uno");
+        // Hidden: not a note, and not listed.
+        std::fs::write(dir.join(".oculta.md"), "x").unwrap();
+        let ids: Vec<_> = store.list().unwrap().into_iter().map(|n| n.id).collect();
+        assert_eq!(ids, vec!["n".to_owned()]);
+        // Deleted for good: its versions too.
+        let name = store.trash("n").unwrap();
+        store.delete_trashed(&name).unwrap();
+        assert!(!store.history_dir("n").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_trash_that_fails_halfway_leaves_everything_in_place() {
+        let (store, dir) = scratch_store("trash-fails");
+        store.add_attachment("n", "foto", "png", b"png").unwrap();
+        // The trash has an `n` already (so it goes in as `n_2`, rewritten),
+        // and `n.md` can't be read.
+        std::fs::create_dir_all(dir.join(".trash")).unwrap();
+        std::fs::write(dir.join(".trash/n.md"), "otra").unwrap();
+        std::fs::create_dir(dir.join("n.md")).unwrap();
+        assert!(store.trash("n").is_err());
+        assert!(dir.join("attachments/n/foto.png").is_file(), "its images are back");
+        assert!(!dir.join(".trash/n_2.md").exists());
+        assert!(!dir.join(".trash/attachments/n_2").exists());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

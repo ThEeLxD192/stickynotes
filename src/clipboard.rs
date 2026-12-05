@@ -23,17 +23,6 @@ pub fn is_image_file(path: &Path) -> bool {
         .is_some_and(|e| IMAGE_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
 }
 
-fn list_types() -> Vec<String> {
-    Command::new("wl-paste")
-        .arg("--list-types")
-        .stderr(Stdio::null())
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).lines().map(str::to_owned).collect())
-        .unwrap_or_default()
-}
-
 /// `file:///a%20b.png` → `/a b.png`.
 fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
     let rest = uri.trim().strip_prefix("file://")?;
@@ -65,9 +54,9 @@ pub fn image_files_in_uri_list(list: &str) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Checks the clipboard for an image. `None` means: paste as text.
-pub fn image_paste() -> Option<ImagePaste> {
-    let types = list_types();
+/// What a paste with these clipboard types (and `uri_list`, if it has one)
+/// brings when it is an image. `None` means: paste as text.
+pub fn image_paste(types: &[String], uri_list: Option<&str>) -> Option<ImagePaste> {
     let preferred = ["image/png", "image/jpeg", "image/webp", "image/gif", "image/bmp"];
     if let Some(mime) = preferred
         .iter()
@@ -77,18 +66,8 @@ pub fn image_paste() -> Option<ImagePaste> {
     {
         return Some(ImagePaste::Data(mime));
     }
-    if types.iter().any(|t| t == "text/uri-list") {
-        let out = Command::new("wl-paste")
-            .args(["--no-newline", "--type", "text/uri-list"])
-            .stderr(Stdio::null())
-            .output()
-            .ok()?;
-        let files = image_files_in_uri_list(&String::from_utf8_lossy(&out.stdout));
-        if !files.is_empty() {
-            return Some(ImagePaste::Files(files));
-        }
-    }
-    None
+    let files = image_files_in_uri_list(uri_list?);
+    (!files.is_empty()).then_some(ImagePaste::Files(files))
 }
 
 /// The clipboard's data of type `mime`.

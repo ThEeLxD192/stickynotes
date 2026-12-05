@@ -31,8 +31,9 @@ pub struct WaylandToEguiInput {
     start_time: Instant,
     /// The monitor's refresh rate: egui steps animations by its frame time.
     refresh: f32,
-    /// Ctrl+V was pressed: the clipboard must be read.
-    paste_requested: bool,
+    /// Ctrl+V (`false`) or Ctrl+Shift+V (`true`, as plain text) was
+    /// pressed: the clipboard must be read.
+    paste_requested: Option<bool>,
     /// Text egui asked to copy.
     copied_text: Option<String>,
     last_key_utf8: Option<String>,
@@ -51,7 +52,7 @@ impl WaylandToEguiInput {
             screen_height: 256,
             start_time: Instant::now(),
             refresh: 60.0,
-            paste_requested: false,
+            paste_requested: None,
             copied_text: None,
             last_key_utf8: None,
             has_keyboard_focus: false,
@@ -137,13 +138,15 @@ impl WaylandToEguiInput {
     }
 
     pub fn handle_keyboard_event(&mut self, event: &KeyEvent, pressed: bool, is_repeat: bool) {
-        // Not with Shift: Ctrl+Shift+X is strikethrough, not cut.
-        if pressed && !is_repeat && self.modifiers.ctrl && !self.modifiers.shift {
-            // Lowercased: with Caps Lock on, Ctrl+C gives `C`.
+        if pressed && !is_repeat && self.modifiers.ctrl {
+            let shift = self.modifiers.shift;
+            // Lowercased: with Caps Lock on, Ctrl+C gives `C`. Copy and
+            // cut not with Shift: Ctrl+Shift+X is strikethrough.
             match lowercase(event.keysym) {
-                Keysym::c => self.events.push(Event::Copy),
-                Keysym::x => self.events.push(Event::Cut),
-                Keysym::v => self.paste_requested = true,
+                Keysym::c if !shift => self.events.push(Event::Copy),
+                Keysym::x if !shift => self.events.push(Event::Cut),
+                // Ctrl+Shift+V: as plain text.
+                Keysym::v => self.paste_requested = Some(shift),
                 _ => (),
             }
         }
@@ -229,7 +232,7 @@ impl WaylandToEguiInput {
         }
     }
 
-    pub fn take_paste_request(&mut self) -> bool {
+    pub fn take_paste_request(&mut self) -> Option<bool> {
         std::mem::take(&mut self.paste_requested)
     }
 

@@ -590,8 +590,9 @@ impl<T: Into<Kind> + Clone> EguiSurfaceState<T> {
                     self.process_egui_frame(ui);
                     self.request_frame();
                 }
-                WaylandEvent::PasteText(_, text) => {
-                    self.input_state.handle_paste_text(text.clone());
+                WaylandEvent::PasteText(_, pasted) => {
+                    remember_pasted(&self.egui_context, pasted.clone());
+                    self.input_state.handle_paste_text(pasted.text.clone());
                     self.process_egui_frame(ui);
                     self.request_frame();
                 }
@@ -609,10 +610,24 @@ impl<T: Into<Kind> + Clone> EguiSurfaceState<T> {
         if let Some(text) = self.input_state.take_copied_text() {
             app.set_clipboard_text(text);
         }
-        if self.input_state.take_paste_request() {
-            app.request_paste(self.wl_surface().clone());
+        if let Some(plain) = self.input_state.take_paste_request() {
+            app.request_paste(self.wl_surface().clone(), plain);
         }
     }
+}
+
+fn pasted_id() -> egui::Id {
+    egui::Id::unique("wayland-pasted")
+}
+
+/// Keeps what a paste brings for the frame its text arrives in.
+pub fn remember_pasted(ctx: &Context, pasted: crate::wayland::Pasted) {
+    ctx.data_mut(|d| d.insert_temp(pasted_id(), pasted));
+}
+
+/// What the paste whose text is in this frame's input brings.
+pub fn take_pasted(ctx: &Context) -> Option<crate::wayland::Pasted> {
+    ctx.data_mut(|d| d.remove_temp(pasted_id()))
 }
 
 fn dropped_uri_list_id() -> egui::Id {

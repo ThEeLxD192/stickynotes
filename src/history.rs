@@ -29,9 +29,14 @@ pub struct Snapshot {
     pub selected_image: Option<u64>,
 }
 
+/// A step back or forward: the note to show, and whether the change between
+/// it and the current one came from outside the app (the file changed on
+/// disk), not from the editor.
+type Step = (Snapshot, bool);
+
 pub struct History {
-    undo: Vec<Snapshot>,
-    redo: Vec<Snapshot>,
+    undo: Vec<Step>,
+    redo: Vec<Step>,
     /// The note as it is now, with the cursor as of the last frame.
     current: Snapshot,
     /// The block (or image) the last edit was in, and when: the next edit
@@ -48,6 +53,16 @@ impl History {
     /// is one of a series (typing in a block, dragging an image's size), so
     /// the series is one step; `None` makes a step of its own.
     pub fn record(&mut self, now: Snapshot, group: Option<u64>) {
+        self.record_change(now, group, false);
+    }
+
+    /// The note as it was reloaded from disk: a step of its own, undone
+    /// like any other, but known to have come from outside.
+    pub fn record_external(&mut self, now: Snapshot) {
+        self.record_change(now, None, true);
+    }
+
+    fn record_change(&mut self, now: Snapshot, group: Option<u64>, external: bool) {
         if now.blocks == self.current.blocks {
             self.moved(now.caret, now.selected_image);
             return;
@@ -58,7 +73,7 @@ impl History {
         };
         let before = std::mem::replace(&mut self.current, now);
         if !joins {
-            self.undo.push(before);
+            self.undo.push((before, external));
             if self.undo.len() > LIMIT {
                 self.undo.remove(0);
             }
@@ -73,22 +88,24 @@ impl History {
         self.current.selected_image = selected_image;
     }
 
-    /// Goes one step back; returns the note to show.
-    pub fn undo(&mut self) -> Option<&Snapshot> {
-        let previous = self.undo.pop()?;
+    /// Goes one step back; returns the note to show, and whether that takes
+    /// back a change made outside the app.
+    pub fn undo(&mut self) -> Option<(&Snapshot, bool)> {
+        let (previous, external) = self.undo.pop()?;
         let current = std::mem::replace(&mut self.current, previous);
-        self.redo.push(current);
+        self.redo.push((current, external));
         self.last_group = None;
-        Some(&self.current)
+        Some((&self.current, external))
     }
 
-    /// Goes one step forward again; returns the note to show.
-    pub fn redo(&mut self) -> Option<&Snapshot> {
-        let next = self.redo.pop()?;
+    /// Goes one step forward again; returns the note to show, and whether
+    /// that brings back a change made outside the app.
+    pub fn redo(&mut self) -> Option<(&Snapshot, bool)> {
+        let (next, external) = self.redo.pop()?;
         let current = std::mem::replace(&mut self.current, next);
-        self.undo.push(current);
+        self.undo.push((current, external));
         self.last_group = None;
-        Some(&self.current)
+        Some((&self.current, external))
     }
 
     pub fn can_undo(&self) -> bool {
@@ -112,8 +129,8 @@ mod tests {
         }
     }
 
-    fn text(s: Option<&Snapshot>) -> String {
-        match s.map(|s| &s.blocks[0]) {
+    fn text(s: Option<(&Snapshot, bool)>) -> String {
+        match s.map(|(s, _)| &s.blocks[0]) {
             Some(Block::Text { text, .. }) => text.clone(),
             _ => "<none>".into(),
         }

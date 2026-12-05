@@ -803,6 +803,14 @@ impl NotesApp {
                     if ui.button(desktop).clicked() {
                         menu_action = Some(ListAction::Desktop(note.id.clone()));
                     }
+                    let has_versions = self.store.as_ref().is_some_and(|s| s.history_dir(&note.id).is_dir());
+                    let versions = ui
+                        .add_enabled(has_versions, egui::Button::new("Versiones anteriores…"))
+                        .on_hover_text("Abre la carpeta con las versiones guardadas de esta nota")
+                        .on_disabled_hover_text("Todavía no hay versiones anteriores de esta nota");
+                    if versions.clicked() {
+                        menu_action = Some(ListAction::History(note.id.clone()));
+                    }
                     ui.separator();
                     if ui.button(RichText::new("Mover a la papelera").color(colors.danger)).clicked() {
                         menu_action = Some(ListAction::Trash(note.id.clone()));
@@ -818,6 +826,13 @@ impl NotesApp {
             Some(ListAction::Pin(id)) => self.toggle_pin(&id),
             Some(ListAction::Desktop(id)) => self.toggle_desktop(&id),
             Some(ListAction::Trash(id)) => self.trash_note(&id),
+            Some(ListAction::History(id)) => {
+                if let Some(store) = &self.store
+                    && let Err(e) = crate::clipboard::open_externally(&store.history_dir(&id))
+                {
+                    self.error = Some(format!("No se pudo abrir la carpeta de versiones: {e}"));
+                }
+            }
             None => {}
         }
     }
@@ -960,6 +975,8 @@ enum ListAction {
     Pin(String),
     Desktop(String),
     Trash(String),
+    /// Open the folder of its earlier versions.
+    History(String),
 }
 
 /// Fonts and text sizes; once per egui context.

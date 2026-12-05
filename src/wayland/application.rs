@@ -136,9 +136,22 @@ pub enum WaylandEvent {
     /// Pointer motion, in logical pixels, independent of where the surfaces
     /// are (it keeps working while a surface moves under the pointer).
     RelativeMotion(f64, f64),
-    /// Text for a paste requested with [`Application::request_paste`]
-    /// (empty when the clipboard holds no text).
-    PasteText(WlSurface, String),
+    /// What a paste requested with [`Application::request_paste`] brings.
+    PasteText(WlSurface, Pasted),
+}
+
+/// A paste, read off the main thread: the text, and what else the
+/// clipboard holds, for the editor to tell images from text.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Pasted {
+    /// Empty when the clipboard holds no text.
+    pub text: String,
+    /// The clipboard's MIME types, as the program that copied offers them.
+    pub types: Vec<String>,
+    /// Its `text/uri-list` (files copied in a file manager), if it has one.
+    pub uri_list: Option<String>,
+    /// Ctrl+Shift+V: as plain text, never as an image.
+    pub plain: bool,
 }
 
 /// Text MIME types, most preferred first.
@@ -1183,33 +1196,46 @@ impl Application {
         let _ = self.conn.flush();
     }
 
-    /// Reads the clipboard's text for `surface`; it arrives as a
-    /// [`WaylandEvent::PasteText`].
-    pub fn request_paste(&mut self, surface: WlSurface) {
+    /// Reads the clipboard for `surface` (`plain`: Ctrl+Shift+V, text
+    /// only); it arrives as a [`WaylandEvent::PasteText`]. Nothing here
+    /// waits on the program that copied: its data is read in a thread.
+    pub fn request_paste(&mut self, surface: WlSurface, plain: bool) {
         let emitter = self.get_event_emitter();
         if let Some((_, text)) = &self.selection {
             // Our own text: reading it through a pipe would wait on ourselves.
-            emitter.emit_events(vec![WaylandEvent::PasteText(surface, text.clone())]);
+            let types = TEXT_MIME_TYPES.iter().map(|t| t.to_string()).collect();
+            let pasted = Pasted { text: text.clone(), types, uri_list: None, plain };
+            emitter.emit_events(vec![WaylandEvent::PasteText(surface, pasted)]);
             return;
         }
-        let offer = self.data_device.as_ref().and_then(|d| d.data().selection_offer());
-        let receiving = offer.and_then(|offer| {
-            let mime = offer.with_mime_types(|types| {
-                TEXT_MIME_TYPES.iter().find(|m| types.iter().any(|t| t == **m)).map(|m| m.to_string())
-            })?;
-            offer.receive(mime).ok()
-        });
-        let Some(mut pipe) = receiving else {
-            emitter.emit_events(vec![WaylandEvent::PasteText(surface, String::new())]);
+        let Some(offer) = self.data_device.as_ref().and_then(|d| d.data().selection_offer()) else {
+            let pasted = Pasted { plain, ..Pasted::default() };
+            emitter.emit_events(vec![WaylandEvent::PasteText(surface, pasted)]);
             return;
+        };
+        let types: Vec<String> = offer.with_mime_types(|types| types.to_vec());
+        let text_mime = TEXT_MIME_TYPES.iter().find(|m| types.iter().any(|t| t == **m));
+        let text_pipe = text_mime.and_then(|mime| offer.receive(mime.to_string()).ok());
+        // Files copied in a file manager: images among them are pasted as
+        // images (an image's own data, if offered, is read by the editor).
+        let wants_files = !plain && !types.iter().any(|t| t.starts_with("image/"));
+        let uri_pipe = if wants_files && types.iter().any(|t| t == URI_LIST) {
+            offer.receive(URI_LIST.to_owned()).ok()
+        } else {
+            None
         };
         let _ = self.conn.flush();
         std::thread::spawn(move || {
-            use std::io::Read;
-            let mut bytes = Vec::new();
-            let _ = pipe.read_to_end(&mut bytes);
-            let text = String::from_utf8_lossy(&bytes).into_owned();
-            emitter.emit_events(vec![WaylandEvent::PasteText(surface, text)]);
+            let read = |pipe: Option<smithay_client_toolkit::data_device_manager::ReadPipe>| {
+                use std::io::Read;
+                let mut bytes = Vec::new();
+                let _ = pipe.map(|mut pipe| pipe.read_to_end(&mut bytes));
+                String::from_utf8_lossy(&bytes).into_owned()
+            };
+            let text = read(text_pipe);
+            let uri_list = uri_pipe.is_some().then(|| read(uri_pipe));
+            let pasted = Pasted { text, types, uri_list, plain };
+            emitter.emit_events(vec![WaylandEvent::PasteText(surface, pasted)]);
         });
     }
 
