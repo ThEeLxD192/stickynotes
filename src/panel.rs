@@ -87,6 +87,9 @@ pub struct Panel {
     geometry: Geometry,
     /// Sub-pixel motion not applied yet.
     remainder: (f64, f64),
+    /// Where it was put (read at start, or the last move or resize): each
+    /// measure of the screen fits this, not the place a smaller screen
+    /// pushed it to.
     saved: Option<Geometry>,
     sizes: Sizes,
     placement: Placement,
@@ -170,15 +173,15 @@ impl Panel {
 
     /// A move or resize ended; returns where the surface is now, to keep.
     /// The monitor changed (resolution, scale, reserved bars): measures its
-    /// free area again, as on the first configure, and keeps the panel
-    /// where it was, as far as it still fits.
+    /// free area again, as on the first configure. The panel goes where it
+    /// was last put, as far as it fits: shrinking the screen and growing it
+    /// back leaves it where it started, not where the small screen pushed it.
     pub fn remeasure(&mut self) {
         if self.area.is_none() {
             // Not measured yet: the first configure will.
             return;
         }
         self.area = None;
-        self.saved = Some(self.geometry);
         self.layer.set_anchor(Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT);
         self.layer.set_margin(0, 0, 0, 0);
         self.layer.set_size(0, 0);
@@ -187,6 +190,8 @@ impl Panel {
 
     pub fn drag_ended(&mut self) -> Geometry {
         self.remainder = (0.0, 0.0);
+        // Where it was put: what a change of screen goes back to.
+        self.saved = Some(self.geometry);
         self.geometry
     }
 
