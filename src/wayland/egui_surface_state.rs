@@ -17,6 +17,7 @@ use smithay_client_toolkit::reexports::csd_frame::WindowState;
 use smithay_client_toolkit::seat::keyboard::KeyEvent;
 use smithay_client_toolkit::seat::keyboard::Modifiers as WaylandModifiers;
 use smithay_client_toolkit::seat::pointer::PointerEvent;
+use smithay_client_toolkit::seat::pointer::PointerEventKind;
 use std::num::NonZero;
 use std::ops::Deref;
 use std::ops::DerefMut;
@@ -44,6 +45,10 @@ pub struct EguiSurfaceState<T: Into<Kind> + Clone> {
     last_ime_output: Option<egui::output::IMEOutput>,
     frame_timings: Option<(Instant, Instant)>,
     has_keyboard_focus: bool,
+    /// The pointer is over this surface: only then is its cursor ours to set.
+    pointer_inside: bool,
+    /// The cursor last set while the pointer is inside (`None`: set it again).
+    cursor_sent: Option<egui::CursorIcon>,
     egui_context: Context,
     frame_scheduler: FrameScheduler,
 }
@@ -87,6 +92,8 @@ impl<T: Into<Kind> + Clone> EguiSurfaceState<T> {
             last_ime_output: None,
             frame_timings: None,
             has_keyboard_focus: false,
+            pointer_inside: false,
+            cursor_sent: None,
             egui_context,
             frame_scheduler,
         }
@@ -262,7 +269,11 @@ impl<T: Into<Kind> + Clone> EguiSurfaceState<T> {
     /// Full render of EGUI frame (layout, input + GPU rendering)
     fn render(&mut self, ui: &mut impl FnMut(&mut egui::Ui)) {
         self.process_egui_frame(ui);
+        self.present();
+    }
 
+    /// Draws the frames processed since the last one.
+    fn present(&mut self) {
         if self.suspended {
             trace!(
                 "[EGUI] Skipping rendering for suspended surface {:?}",
@@ -273,6 +284,21 @@ impl<T: Into<Kind> + Clone> EguiSurfaceState<T> {
 
         if let Some(full_output) = self.last_fulloutput.take() {
             self.render_to_wgpu(full_output);
+        }
+    }
+
+    /// Shows egui's cursor for the pointer, if it is over this surface and
+    /// the cursor changed.
+    fn update_cursor(&mut self, app: &mut Application) {
+        if !self.pointer_inside {
+            return;
+        }
+        let Some(icon) = self.last_fulloutput.as_ref().map(|o| o.platform_output.cursor_icon) else {
+            return;
+        };
+        if self.cursor_sent != Some(icon) {
+            self.cursor_sent = Some(icon);
+            app.set_cursor(egui_to_cursor_shape(icon));
         }
     }
 
@@ -389,7 +415,10 @@ impl<T: Into<Kind> + Clone> EguiSurfaceState<T> {
                     self.request_dispatch_frame(app);
                 }
                 WaylandEvent::Frame(_, _) => {
-                    self.render(ui);
+                    self.process_egui_frame(ui);
+                    self.update_cursor(app);
+                    self.sync_text_input_cursor(app);
+                    self.present();
                 }
                 WaylandEvent::ScaleFactorChanged(_, factor) => {
                     self.scale_factor_changed(*factor);
@@ -403,15 +432,25 @@ impl<T: Into<Kind> + Clone> EguiSurfaceState<T> {
                         position: position.clone(),
                         kind: event_kind.clone(),
                     });
-                    self.process_egui_frame(ui);
-                    if let Some(cursor) = self
-                        .last_fulloutput
-                        .as_ref()
-                        .map(|o| o.platform_output.cursor_icon)
-                    {
-                        app.set_cursor(egui_to_cursor_shape(cursor));
+                    match event_kind {
+                        PointerEventKind::Enter { .. } => {
+                            self.pointer_inside = true;
+                            // Entering resets the cursor: set it again.
+                            self.cursor_sent = None;
+                        }
+                        PointerEventKind::Leave { .. } => self.pointer_inside = false,
+                        _ => {}
                     }
-                    self.sync_text_input_cursor(app);
+                    if matches!(event_kind, PointerEventKind::Motion { .. } | PointerEventKind::Axis { .. }) {
+                        // These come by the hundred per second (as fast as
+                        // the mouse reports): egui sees them all in the next
+                        // frame instead of running once for each.
+                        self.request_frame();
+                    } else {
+                        self.process_egui_frame(ui);
+                        self.update_cursor(app);
+                        self.sync_text_input_cursor(app);
+                    }
                 }
                 WaylandEvent::KeyboardEnter(_, _serials, _keysyms) => {
                     self.handle_keyboard_enter();

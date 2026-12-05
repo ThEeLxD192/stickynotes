@@ -16,8 +16,6 @@ use std::time::Instant;
 
 /// Time without typing before the note is written to disk.
 pub const AUTOSAVE_AFTER: Duration = Duration::from_millis(800);
-/// How often the file is checked for outside changes.
-const CHECK_EVERY: Duration = Duration::from_millis(1500);
 
 /// The file changed under unsaved edits.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -48,7 +46,6 @@ pub struct Session {
     disk_stamp: Option<Stamp>,
     disk_text: String,
     pub conflict: Option<Conflict>,
-    last_check: Instant,
 }
 
 impl Session {
@@ -62,7 +59,6 @@ impl Session {
             disk_stamp: stamp,
             disk_text: text,
             conflict: None,
-            last_check: Instant::now(),
         })
     }
 
@@ -112,19 +108,9 @@ impl Session {
         }
     }
 
-    /// Checks the file every so often (`force`: now).
-    pub fn poll(&mut self, store: &Store, ctx: &egui::Context, force: bool) -> DiskChange {
-        if !force && self.last_check.elapsed() < CHECK_EVERY {
-            ctx.request_repaint_after(CHECK_EVERY);
-            return DiskChange::None;
-        }
-        ctx.request_repaint_after(CHECK_EVERY);
-        self.check(store)
-    }
-
     /// Compares the file with what was last read or written, and acts.
-    fn check(&mut self, store: &Store) -> DiskChange {
-        self.last_check = Instant::now();
+    /// Views call it when the notes folder changed (see `watch.rs`).
+    pub fn check(&mut self, store: &Store) -> DiskChange {
         if self.conflict.is_some() {
             return DiskChange::Conflict;
         }

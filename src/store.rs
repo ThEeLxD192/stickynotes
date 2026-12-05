@@ -14,6 +14,8 @@ pub struct NoteMeta {
     pub id: String,
     pub title: String,
     pub modified: SystemTime,
+    /// The file's size when read: with `modified`, tells whether it changed.
+    pub len: u64,
     /// When the note was made: from its id (the app names notes after their
     /// creation time), else its modification time. Files are replaced on
     /// every save, so the file system's birth time is no use.
@@ -46,12 +48,17 @@ pub struct Store {
 
 impl Store {
     pub fn open() -> io::Result<Self> {
+        let dir = Self::default_dir().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "HOME is not set"))?;
+        Self::at(dir)
+    }
+
+    /// Where [`Store::open`] keeps the notes.
+    pub fn default_dir() -> Option<PathBuf> {
         let data_home = std::env::var_os("XDG_DATA_HOME")
             .map(PathBuf::from)
             .filter(|p| p.is_absolute())
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "HOME is not set"))?;
-        Self::at(data_home.join("stickynotes").join("notes"))
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))?;
+        Some(data_home.join("stickynotes").join("notes"))
     }
 
     pub fn at(dir: PathBuf) -> io::Result<Self> {
@@ -65,6 +72,15 @@ impl Store {
 
     /// All notes, most recently modified first.
     pub fn list(&self) -> io::Result<Vec<NoteMeta>> {
+        self.list_reusing(&[])
+    }
+
+    /// Like [`Store::list`], but notes in `previous` whose file has the same
+    /// modification time and size are kept as they are instead of read
+    /// again: the folder only gets one `stat` per note.
+    pub fn list_reusing(&self, previous: &[NoteMeta]) -> io::Result<Vec<NoteMeta>> {
+        let previous: std::collections::HashMap<&str, &NoteMeta> =
+            previous.iter().map(|n| (n.id.as_str(), n)).collect();
         let mut notes = Vec::new();
         for entry in fs::read_dir(&self.dir)? {
             let entry = entry?;
@@ -75,12 +91,22 @@ impl Store {
             let Some(id) = path.file_stem().and_then(|s| s.to_str()) else {
                 continue;
             };
-            let modified = entry.metadata()?.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+            let meta = entry.metadata()?;
+            let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+            let len = meta.len();
+            if let Some(known) = previous.get(id)
+                && known.modified == modified
+                && known.len == len
+            {
+                notes.push((*known).clone());
+                continue;
+            }
             let text = fs::read_to_string(&path).unwrap_or_default();
             notes.push(NoteMeta {
                 id: id.to_owned(),
                 title: title_of(&text),
                 modified,
+                len,
                 created: created_from_id(id).unwrap_or(modified),
                 text,
             });
@@ -288,6 +314,28 @@ pub fn state_file(name: &str) -> Option<PathBuf> {
     Some(dir.join("stickynotes").join(name))
 }
 
+/// Writes a state file whole or not at all: to a temporary file first,
+/// flushed to disk, then renamed over the old one. A plain write empties
+/// the file before filling it, and a crash or power cut in between (a
+/// reboot) would leave it empty or cut, and everything in it forgotten.
+pub fn write_state(name: &str, bytes: &[u8]) {
+    let Some(path) = state_file(name) else { return };
+    let tmp = path.with_extension("json.tmp");
+    let result = (|| {
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        let mut file = fs::File::create(&tmp)?;
+        io::Write::write_all(&mut file, bytes)?;
+        file.sync_all()?;
+        fs::rename(&tmp, &path)
+    })();
+    if let Err(e) = result {
+        let _ = fs::remove_file(&tmp);
+        log::warn!("could not save {}: {e}", path.display());
+    }
+}
+
 /// `base`, or `base_2`, `base_3`... the first one `free` accepts.
 fn free_name(base: &str, free: impl Fn(&str) -> bool) -> String {
     let mut name = base.to_owned();
@@ -384,6 +432,29 @@ mod tests {
         let ids: Vec<_> = store.list().unwrap().into_iter().map(|n| n.id).collect();
         assert_eq!(ids, vec![b]);
         assert!(dir.join(".trash").join(format!("{a}.md")).exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn listing_again_rereads_only_changed_notes() {
+        let (store, dir) = scratch_store("relist");
+        store.save("a", "uno").unwrap();
+        store.save("b", "dos").unwrap();
+        let mut notes = store.list().unwrap();
+        // A stale title that only a reread would fix: kept if `a` is unchanged.
+        notes.iter_mut().find(|n| n.id == "a").unwrap().title = "en caché".into();
+
+        store.save("b", "tres!").unwrap();
+        store.save("c", "cuatro").unwrap();
+        let notes = store.list_reusing(&notes).unwrap();
+        let title = |id: &str| notes.iter().find(|n| n.id == id).map(|n| n.title.clone());
+        assert_eq!(title("a").as_deref(), Some("en caché"), "unchanged: not reread");
+        assert_eq!(title("b").as_deref(), Some("tres!"), "changed: reread");
+        assert_eq!(title("c").as_deref(), Some("cuatro"), "new: read");
+
+        std::fs::remove_file(dir.join("a.md")).unwrap();
+        let notes = store.list_reusing(&notes).unwrap();
+        assert!(notes.iter().all(|n| n.id != "a"), "deleted: gone");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

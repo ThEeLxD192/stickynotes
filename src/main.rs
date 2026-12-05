@@ -17,6 +17,7 @@ mod snapshot;
 mod store;
 mod theme;
 mod ui;
+mod watch;
 mod wayland;
 
 use desktop::DesktopNote;
@@ -332,7 +333,7 @@ impl Shell {
                 Request::Trashed(id) => {
                     // The file is gone: nothing to save.
                     self.hide_note(&id, false);
-                    if self.desktop.remove(&id) {
+                    if self.desktop.forget(&id) {
                         self.desktop_changed();
                     }
                 }
@@ -347,14 +348,12 @@ impl Shell {
                     if origin != Origin::Panel
                         && let Some(panel) = &mut self.panel
                     {
-                        let ctx = panel.surface.context().clone();
-                        panel.content.note_saved_elsewhere(&id, &ctx);
+                        panel.content.note_saved_elsewhere(&id);
                         panel.surface.request_frame();
                     }
                     for view in &mut self.notes {
                         if origin != Origin::Note(view.content.id().to_owned()) && view.content.id() == id {
-                            let ctx = view.surface.context().clone();
-                            view.content.note_saved_elsewhere(&ctx);
+                            view.content.note_saved_elsewhere();
                             view.surface.request_frame();
                         }
                     }

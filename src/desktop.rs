@@ -17,6 +17,7 @@ use crate::session::Session;
 use crate::store::Store;
 use crate::theme::Colors;
 use crate::theme::ThemeWatcher;
+use crate::watch::DiskWatch;
 use egui::Color32;
 use egui::RichText;
 use serde::Deserialize;
@@ -107,6 +108,10 @@ pub struct Entry {
 pub struct DesktopState {
     #[serde(default)]
     pub notes: Vec<Entry>,
+    /// Notes taken off the desktop: their place, monitor and color, so they
+    /// come back as they were when put on it again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub off: Vec<Entry>,
 }
 
 impl DesktopState {
@@ -118,14 +123,7 @@ impl DesktopState {
     }
 
     pub fn save(&self) {
-        let Some(path) = crate::store::state_file("desktop.json") else { return };
-        let result = path
-            .parent()
-            .map_or(Ok(()), std::fs::create_dir_all)
-            .and_then(|_| std::fs::write(&path, serde_json::to_vec_pretty(self).unwrap_or_default()));
-        if let Err(e) = result {
-            log::warn!("could not save {}: {e}", path.display());
-        }
+        crate::store::write_state("desktop.json", &serde_json::to_vec_pretty(self).unwrap_or_default());
     }
 
     pub fn ids(&self) -> Vec<String> {
@@ -140,20 +138,37 @@ impl DesktopState {
         self.notes.iter_mut().find(|n| n.id == id)
     }
 
-    /// Adds a note; false if it was already there.
+    /// Adds a note, where and how it was if it was there before; false if
+    /// it is already there.
     pub fn add(&mut self, id: &str) -> bool {
         if self.get(id).is_some() {
             return false;
         }
-        self.notes.push(Entry { id: id.to_owned(), geometry: None, output: None, tint: Tint::default() });
+        let entry = match self.off.iter().position(|n| n.id == id) {
+            Some(index) => self.off.remove(index),
+            None => Entry { id: id.to_owned(), geometry: None, output: None, tint: Tint::default() },
+        };
+        self.notes.push(entry);
         true
     }
 
-    /// Takes a note off; false if it wasn't there.
+    /// Takes a note off, remembering its place and color; false if it
+    /// wasn't there.
     pub fn remove(&mut self, id: &str) -> bool {
-        let before = self.notes.len();
+        let Some(index) = self.notes.iter().position(|n| n.id == id) else { return false };
+        let entry = self.notes.remove(index);
+        self.off.retain(|n| n.id != id);
+        self.off.push(entry);
+        true
+    }
+
+    /// The note is gone: takes it off and forgets it; false if it wasn't
+    /// on the desktop or remembered.
+    pub fn forget(&mut self, id: &str) -> bool {
+        let before = self.notes.len() + self.off.len();
         self.notes.retain(|n| n.id != id);
-        self.notes.len() != before
+        self.off.retain(|n| n.id != id);
+        self.notes.len() + self.off.len() != before
     }
 }
 
@@ -166,6 +181,7 @@ pub struct DesktopNote {
     missing: bool,
     error: Option<String>,
     theme: ThemeWatcher,
+    disk: DiskWatch,
     fonts_loaded: bool,
     tint: Tint,
     tint_changed: bool,
@@ -185,6 +201,7 @@ impl DesktopNote {
             missing: false,
             error: None,
             theme: ThemeWatcher::new(),
+            disk: DiskWatch::new(),
             fonts_loaded: false,
             tint,
             tint_changed: false,
@@ -239,9 +256,9 @@ impl DesktopNote {
     }
 
     /// Another view wrote this note: reread it.
-    pub fn note_saved_elsewhere(&mut self, ctx: &egui::Context) {
+    pub fn note_saved_elsewhere(&mut self) {
         if let (Some(store), Some(session)) = (&self.store, &mut self.session) {
-            session.poll(store, ctx, true);
+            session.check(store);
         } else if self.missing
             && let Some(store) = &self.store
             && let Ok(session) = Session::open(store, &self.id)
@@ -251,14 +268,14 @@ impl DesktopNote {
         }
     }
 
-    fn sync_with_disk(&mut self, ctx: &egui::Context) {
+    fn sync_with_disk(&mut self, ctx: &egui::Context, disk_changed: bool) {
         let (Some(store), Some(session)) = (&self.store, &mut self.session) else { return };
         match session.autosave(store, ctx) {
             Ok(true) => self.requests.push(Request::Saved(self.id.clone())),
             Ok(false) => {}
             Err(e) => self.error = Some(e),
         }
-        if session.poll(store, ctx, false) == DiskChange::Deleted {
+        if disk_changed && session.check(store) == DiskChange::Deleted {
             self.session = None;
             self.missing = true;
         }
@@ -270,8 +287,9 @@ impl DesktopNote {
             self.fonts_loaded = true;
             crate::ui::setup_context(&ctx);
         }
-        self.theme.poll(&ctx);
-        self.sync_with_disk(&ctx);
+        let disk_changed = self.disk.changed(&ctx);
+        self.theme.poll(&ctx, disk_changed);
+        self.sync_with_disk(&ctx, disk_changed);
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S)) {
             self.save_now();
         }
@@ -465,6 +483,29 @@ mod tests {
         assert_eq!(back.notes[0].tint, Tint::Yellow);
         assert!(state.remove("a"));
         assert!(state.ids().is_empty());
+    }
+
+    #[test]
+    fn notes_put_back_come_back_as_they_were() {
+        let mut state = DesktopState::default();
+        state.add("a");
+        let entry = state.get_mut("a").unwrap();
+        entry.tint = Tint::Purple;
+        entry.geometry = Some(Geometry { x: 10, y: 20, width: 400, height: 300 });
+        entry.output = Some("HDMI-A-1".into());
+        let before = entry.clone();
+        assert!(state.remove("a"));
+        assert!(!state.remove("a"));
+        // Remembered across restarts.
+        let json = serde_json::to_string(&state).unwrap();
+        let mut state: DesktopState = serde_json::from_str(&json).unwrap();
+        assert!(state.add("a"));
+        assert_eq!(state.get("a"), Some(&before));
+        assert!(state.off.is_empty());
+        // A trashed note is forgotten for good.
+        assert!(state.forget("a"));
+        assert!(state.add("a"));
+        assert_eq!(state.get("a").unwrap().tint, Tint::default());
     }
 
     #[test]

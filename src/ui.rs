@@ -13,6 +13,7 @@ use crate::store::Store;
 use crate::store::TrashedNote;
 use crate::theme::Colors;
 use crate::theme::ThemeWatcher;
+use crate::watch::DiskWatch;
 use egui::FontFamily;
 use egui::FontId;
 use egui::Key;
@@ -30,7 +31,6 @@ const PANEL_INSET: f32 = 4.0;
 
 /// How often the notes folder is checked for notes added or changed
 /// elsewhere.
-const LIST_CHECK_EVERY: Duration = Duration::from_secs(2);
 /// How long "Deshacer" stays offered after moving a note to the trash.
 const UNDO_TRASH_FOR: Duration = Duration::from_secs(10);
 
@@ -63,14 +63,7 @@ impl ListPrefs {
     }
 
     fn save(&self) {
-        let Some(path) = crate::store::state_file("list.json") else { return };
-        let result = path
-            .parent()
-            .map_or(Ok(()), std::fs::create_dir_all)
-            .and_then(|_| std::fs::write(&path, serde_json::to_vec_pretty(self).unwrap_or_default()));
-        if let Err(e) = result {
-            log::warn!("could not save {}: {e}", path.display());
-        }
+        crate::store::write_state("list.json", &serde_json::to_vec_pretty(self).unwrap_or_default());
     }
 }
 
@@ -86,6 +79,7 @@ pub struct NotesApp {
     notes: Vec<NoteMeta>,
     session: Option<Session>,
     theme: ThemeWatcher,
+    disk: DiskWatch,
     fonts_loaded: bool,
     /// Esc, the close button or `stickynotes toggle`: save and leave.
     close_requested: bool,
@@ -109,7 +103,6 @@ pub struct NotesApp {
     /// The last note moved to the trash (its name there), for "Deshacer".
     last_trashed: Option<(String, Instant)>,
     dir_stamp: Option<SystemTime>,
-    last_list_check: Instant,
     /// Notes shown on the desktop (the main loop keeps this up to date).
     desktop: Vec<String>,
     requests: Vec<Request>,
@@ -127,6 +120,7 @@ impl NotesApp {
             notes: Vec::new(),
             session: None,
             theme: ThemeWatcher::new(),
+            disk: DiskWatch::new(),
             fonts_loaded: false,
             close_requested: false,
             toolbar_rect: None,
@@ -142,7 +136,6 @@ impl NotesApp {
             confirm_empty: false,
             last_trashed: None,
             dir_stamp: None,
-            last_list_check: Instant::now(),
             desktop: Vec::new(),
             requests: Vec::new(),
         };
@@ -164,7 +157,7 @@ impl NotesApp {
     fn reload_list(&mut self) {
         let Some(store) = &self.store else { return };
         self.dir_stamp = store.dir_stamp();
-        match store.list() {
+        match store.list_reusing(&self.notes) {
             Ok(notes) => self.notes = notes,
             Err(e) => self.error = Some(format!("No se pudieron leer las notas: {e}")),
         }
@@ -250,11 +243,11 @@ impl NotesApp {
     }
 
     /// Another view wrote this note: if it is open here, reread it.
-    pub fn note_saved_elsewhere(&mut self, id: &str, ctx: &egui::Context) {
+    pub fn note_saved_elsewhere(&mut self, id: &str) {
         if let (Some(store), Some(session)) = (&self.store, &mut self.session)
             && session.id() == id
         {
-            session.poll(store, ctx, true);
+            session.check(store);
         }
         self.reload_list();
     }
@@ -413,7 +406,7 @@ impl NotesApp {
     }
 
     /// Saving, and noticing changes made outside the app.
-    fn sync_with_disk(&mut self, ctx: &egui::Context) {
+    fn sync_with_disk(&mut self, ctx: &egui::Context, disk_changed: bool) {
         let Some(store) = &self.store else { return };
         let mut saved = false;
         let mut deleted = false;
@@ -422,10 +415,8 @@ impl NotesApp {
                 Ok(wrote) => saved = wrote,
                 Err(e) => self.error = Some(e),
             }
-            match session.poll(store, ctx, false) {
-                DiskChange::Deleted => deleted = true,
-                DiskChange::Reloaded => self.last_list_check = Instant::now() - LIST_CHECK_EVERY,
-                DiskChange::None | DiskChange::Conflict => {}
+            if disk_changed && session.check(store) == DiskChange::Deleted {
+                deleted = true;
             }
         }
         if saved {
@@ -438,14 +429,14 @@ impl NotesApp {
                 self.open(&first);
             }
         }
-        if self.last_list_check.elapsed() >= LIST_CHECK_EVERY {
-            self.last_list_check = Instant::now();
-            let stamp = self.store.as_ref().and_then(Store::dir_stamp);
-            if stamp != self.dir_stamp {
-                self.reload_list();
-                if self.view == View::Trash {
-                    self.reload_trash();
-                }
+        if disk_changed {
+            // Cheap: a `stat` per note, and only changed notes are read.
+            // It also catches notes edited in place, which leave the
+            // folder's own stamp alone.
+            let folder_changed = self.store.as_ref().and_then(Store::dir_stamp) != self.dir_stamp;
+            self.reload_list();
+            if folder_changed && self.view == View::Trash {
+                self.reload_trash();
             }
         }
     }
@@ -453,9 +444,10 @@ impl NotesApp {
     pub fn ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         self.setup_context(&ctx);
-        self.theme.poll(&ctx);
+        let disk_changed = self.disk.changed(&ctx);
+        self.theme.poll(&ctx, disk_changed);
         self.handle_shortcuts(&ctx);
-        self.sync_with_disk(&ctx);
+        self.sync_with_disk(&ctx, disk_changed);
 
         // The surface is transparent: the panel is a rounded card on it.
         let colors = self.theme.colors;
@@ -553,23 +545,6 @@ impl NotesApp {
                         self.toggle_desktop(id);
                     }
 
-                    // "Deshacer" for a moment after moving a note to the trash.
-                    if let Some((name, at)) = self.last_trashed.clone() {
-                        if at.elapsed() < UNDO_TRASH_FOR {
-                            ui.add_space(8.0);
-                            ui.label(RichText::new("Nota en la papelera").color(colors.text_weak).small());
-                            let undo = ui.small_button("Deshacer");
-                            buttons.push(undo.rect);
-                            if undo.clicked() {
-                                self.last_trashed = None;
-                                self.restore(&name);
-                            }
-                            ui.ctx().request_repaint_after(UNDO_TRASH_FOR - at.elapsed());
-                        } else {
-                            self.last_trashed = None;
-                        }
-                    }
-
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let close = ui.button("Cerrar").on_hover_text("Esc");
                         buttons.push(close.rect);
@@ -590,6 +565,24 @@ impl NotesApp {
                         }
                     });
                 });
+                // "Deshacer" for a moment after moving a note to the trash. On its
+                // own row: on the first one it ran into "Guardado" in a narrow panel.
+                if let Some((name, at)) = self.last_trashed.clone() {
+                    if at.elapsed() < UNDO_TRASH_FOR {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Nota en la papelera").color(colors.text_weak).small());
+                            let undo = ui.small_button("Deshacer");
+                            buttons.push(undo.rect);
+                            if undo.clicked() {
+                                self.last_trashed = None;
+                                self.restore(&name);
+                            }
+                        });
+                        ui.ctx().request_repaint_after(UNDO_TRASH_FOR - at.elapsed());
+                    } else {
+                        self.last_trashed = None;
+                    }
+                }
                 if let Some(error) = self.error.clone() {
                     ui.horizontal(|ui| {
                         ui.colored_label(colors.danger, error);
@@ -642,7 +635,12 @@ impl NotesApp {
             }
             View::Trash => {
                 ui.horizontal(|ui| {
-                    if ui.add(egui::Button::new("← Notas").frame(false)).clicked() {
+                    // Drawn, like the trash icon: the font has no "←".
+                    let label = RichText::new("      Notas").color(colors.text_weak);
+                    let response = ui.add(egui::Button::new(label).frame(false));
+                    let icon = egui::Rect::from_min_size(response.rect.left_top(), egui::vec2(24.0, response.rect.height()));
+                    crate::icons::paint(ui.painter(), icon, crate::icons::Icon::Back, colors.text_weak);
+                    if response.clicked() {
                         self.view = View::Notes;
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

@@ -403,6 +403,26 @@ impl From<WaylandError> for InternalDispatcherError {
     }
 }
 
+fn ignore_would_block(result: Result<(), WaylandError>) -> Result<(), WaylandError> {
+    match result {
+        Err(WaylandError::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(()),
+        other => other,
+    }
+}
+
+/// Blocks until the Wayland socket has data to read (or is closed).
+fn wait_readable(fd: std::os::fd::BorrowedFd<'_>) -> Result<(), WaylandError> {
+    use rustix::event::{PollFd, PollFlags, poll};
+    let mut fds = [PollFd::new(&fd, PollFlags::IN | PollFlags::ERR)];
+    loop {
+        match poll(&mut fds, None) {
+            Ok(_) => return Ok(()),
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(e) => return Err(WaylandError::Io(e.into())),
+        }
+    }
+}
+
 struct InternalDispatcherThread {
     conn: Option<Connection>,
     event_queue: EventQueue<Application>,
@@ -479,11 +499,18 @@ impl InternalDispatcherThread {
             None => return Ok(false),
         }
 
-        conn.flush()?;
+        // A full socket buffer is not fatal: the rest goes out on the next flush.
+        ignore_would_block(conn.flush())?;
 
-        // This function execution can take sometimes seconds (if no events are coming)
         if let Some(guard) = conn.prepare_read() {
-            guard.read_without_dispatch()?;
+            // `read_without_dispatch` does not wait: with nothing on the
+            // socket it returns at once. Wait here until the compositor
+            // sends something, or the loop spins at full speed between this
+            // thread and the main one.
+            wait_readable(guard.connection_fd())?;
+            // Another reader (the GPU driver's own queue) may have taken the
+            // data first; that is not an error, just nothing for us.
+            ignore_would_block(guard.read_without_dispatch())?;
         } else {
             // Goal is that this branch is never or very seldomly hit
             log::trace!("[DISPATCH] prepare_read failed, events were already queued");

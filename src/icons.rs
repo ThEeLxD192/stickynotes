@@ -22,6 +22,8 @@ pub enum Icon {
     Open,
     /// Three dots: more buttons than fit.
     More,
+    /// An arrow to the left: go back.
+    Back,
 }
 
 /// Size of the drawing inside its rect.
@@ -115,6 +117,10 @@ pub fn paint(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
             for x in [0.2, 0.5, 0.8] {
                 painter.circle_filled(p(x, 0.5), 1.6, color);
             }
+        }
+        Icon::Back => {
+            line(vec![p(0.84, 0.5), p(0.16, 0.5)]);
+            line(vec![p(0.42, 0.24), p(0.16, 0.5), p(0.42, 0.76)]);
         }
         Icon::Open => {
             line(vec![p(0.48, 0.18), p(0.16, 0.18), p(0.16, 0.84), p(0.82, 0.84), p(0.82, 0.52)]);

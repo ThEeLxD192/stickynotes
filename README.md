@@ -28,6 +28,18 @@ Para que las notas del escritorio aparezcan al iniciar sesión:
 exec-once = stickynotes desktop
 ```
 
+o, con la configuración en Lua y uwsm:
+
+```lua
+-- hyprland.lua
+hl.on("hyprland.start", function ()
+    hl.exec_cmd("uwsm app -- stickynotes desktop")
+end)
+```
+
+Sin esto, tras reiniciar las notas del escritorio no salen hasta que se abre
+el panel.
+
 Hyprland anima cada cambio de posición de una capa layer-shell (con la
 curva de `layersIn`), así que al arrastrar el panel o una nota va detrás del
 cursor. Para que sigan al ratón sin retraso, quítales las animaciones (también
@@ -133,10 +145,13 @@ pega la nota en el escritorio: encima del wallpaper y debajo de las
 ventanas, en su monitor. Se escribe en ella directamente (con una barra de
 formato reducida mientras tiene el teclado), se mueve desde su cabecera y
 cambia de tamaño desde los bordes. Arriba a la derecha: su color, abrirla en
-el panel y quitarla del escritorio (la nota sigue en la lista).
+el panel y quitarla del escritorio (la nota sigue en la lista, y si se
+vuelve a poner sale con el mismo color, tamaño y lugar).
 
 Dónde está cada una, en qué monitor y de qué color se guarda en
-`$XDG_STATE_HOME/stickynotes/desktop.json`. Si su monitor se desconecta, la
+`$XDG_STATE_HOME/stickynotes/desktop.json` (y lo mismo de las que se quitaron,
+para cuando vuelvan). Los archivos de estado se escriben enteros o nada: un
+apagón o un reinicio a mitad de una escritura no los deja vacíos. Si su monitor se desconecta, la
 nota pasa a otro y vuelve cuando se reconecta. Solo toma el teclado con el
 ratón encima o mientras escribes en ella, así que aparecer al iniciar sesión
 no le quita el foco a nada.

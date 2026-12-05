@@ -7,8 +7,6 @@ use egui::CornerRadius;
 use egui::Stroke;
 use serde::Deserialize;
 use std::path::PathBuf;
-use std::time::Duration;
-use std::time::Instant;
 use std::time::SystemTime;
 
 #[derive(Clone, Debug, Deserialize)]
@@ -143,7 +141,7 @@ pub fn apply(ctx: &egui::Context, c: &Colors) {
     ctx.set_theme(egui::Theme::Dark);
 }
 
-fn palette_path() -> Option<PathBuf> {
+pub fn palette_path() -> Option<PathBuf> {
     std::env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
@@ -155,29 +153,27 @@ fn palette_path() -> Option<PathBuf> {
 pub struct ThemeWatcher {
     path: Option<PathBuf>,
     loaded_mtime: Option<SystemTime>,
-    last_check: Option<Instant>,
+    loaded: bool,
     pub colors: Colors,
 }
-
-const CHECK_EVERY: Duration = Duration::from_secs(3);
 
 impl ThemeWatcher {
     pub fn new() -> Self {
         Self {
             path: palette_path(),
             loaded_mtime: None,
-            last_check: None,
+            loaded: false,
             colors: Colors::from(&Palette::default()),
         }
     }
 
     /// Applies the palette the first time and whenever the file changes.
-    /// Checking is one `stat` every few seconds.
-    pub fn poll(&mut self, ctx: &egui::Context) {
-        let due = self.last_check.is_none_or(|t| t.elapsed() >= CHECK_EVERY);
-        if due {
-            let first = self.last_check.is_none();
-            self.last_check = Some(Instant::now());
+    /// `disk_changed` (see `watch.rs`): the file may have changed, so one
+    /// `stat` tells.
+    pub fn poll(&mut self, ctx: &egui::Context, disk_changed: bool) {
+        if disk_changed || !self.loaded {
+            let first = !self.loaded;
+            self.loaded = true;
             let mtime = self
                 .path
                 .as_ref()
@@ -195,6 +191,5 @@ impl ThemeWatcher {
                 apply(ctx, &self.colors);
             }
         }
-        ctx.request_repaint_after(CHECK_EVERY);
     }
 }

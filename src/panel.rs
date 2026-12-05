@@ -16,7 +16,6 @@ use serde::Serialize;
 use smithay_client_toolkit::shell::WaylandSurface;
 use smithay_client_toolkit::shell::wlr_layer::Anchor;
 use smithay_client_toolkit::shell::wlr_layer::LayerSurface;
-use std::path::PathBuf;
 
 pub const DEFAULT_SIZE: (i32, i32) = (960, 640);
 pub const MIN_SIZE: (i32, i32) = (520, 360);
@@ -183,24 +182,13 @@ impl Panel {
     }
 }
 
-fn state_file() -> Option<PathBuf> {
-    crate::store::state_file("panel.json")
-}
-
 fn load() -> Option<Geometry> {
-    serde_json::from_slice(&std::fs::read(state_file()?).ok()?).ok()
+    serde_json::from_slice(&std::fs::read(crate::store::state_file("panel.json")?).ok()?).ok()
 }
 
 /// Keeps the panel's place for next time.
 pub fn save(geometry: Geometry) {
-    let Some(path) = state_file() else { return };
-    let result = path
-        .parent()
-        .map_or(Ok(()), std::fs::create_dir_all)
-        .and_then(|_| std::fs::write(&path, serde_json::to_vec(&geometry).unwrap_or_default()));
-    if let Err(e) = result {
-        log::warn!("could not save the panel position to {}: {e}", path.display());
-    }
+    crate::store::write_state("panel.json", &serde_json::to_vec(&geometry).unwrap_or_default());
 }
 
 #[cfg(test)]

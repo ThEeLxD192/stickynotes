@@ -1,0 +1,213 @@
+//! Noticing files changed on disk without looking every few seconds.
+//!
+//! One thread waits on inotify for the notes folder and the wallpaper
+//! palette. When something there changes it counts a new generation and asks
+//! every view for a frame; in that frame each view sees the new generation
+//! and checks what it shows (the open note's stamp, the list, the palette).
+//! While nothing changes, nothing wakes up.
+//!
+//! Without inotify (or if its thread stops), views go back to checking every
+//! few seconds.
+
+use rustix::fs::inotify;
+use rustix::fd::OwnedFd;
+use std::ffi::OsStr;
+use std::mem::MaybeUninit;
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::OnceLock;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+use std::time::Instant;
+
+/// How often views look when inotify can't tell them.
+const FALLBACK_EVERY: Duration = Duration::from_secs(2);
+
+/// What happens in the notes folder: a note written, renamed or deleted.
+const NOTES_EVENTS: inotify::WatchFlags = inotify::WatchFlags::CLOSE_WRITE
+    .union(inotify::WatchFlags::MOVED_TO)
+    .union(inotify::WatchFlags::MOVED_FROM)
+    .union(inotify::WatchFlags::CREATE)
+    .union(inotify::WatchFlags::DELETE)
+    .union(inotify::WatchFlags::ONLYDIR);
+
+/// The palette's folder may not exist yet: its parent tells when it does.
+const PARENT_EVENTS: inotify::WatchFlags = inotify::WatchFlags::CREATE
+    .union(inotify::WatchFlags::MOVED_TO)
+    .union(inotify::WatchFlags::ONLYDIR);
+
+struct Shared {
+    generation: AtomicU64,
+    /// The thread stopped: views look by themselves again.
+    failed: AtomicBool,
+    /// Views to wake, by subscription.
+    views: Mutex<Vec<(u64, egui::Context)>>,
+    next_id: AtomicU64,
+}
+
+impl Shared {
+    fn wake_all(&self) {
+        for (_, ctx) in self.views.lock().unwrap().iter() {
+            ctx.request_repaint();
+        }
+    }
+}
+
+static SHARED: OnceLock<Option<Arc<Shared>>> = OnceLock::new();
+
+fn shared() -> Option<&'static Arc<Shared>> {
+    SHARED.get_or_init(start).as_ref()
+}
+
+/// The palette file, its folder and that folder's parent.
+struct PalettePaths {
+    file: PathBuf,
+    dir: PathBuf,
+    parent: PathBuf,
+}
+
+fn start() -> Option<Arc<Shared>> {
+    if cfg!(test) {
+        return None;
+    }
+    let notes = crate::store::Store::default_dir()?;
+    let fd = match inotify::init(inotify::CreateFlags::CLOEXEC) {
+        Ok(fd) => fd,
+        Err(e) => {
+            log::warn!("inotify no disponible ({e}): se revisa el disco cada pocos segundos");
+            return None;
+        }
+    };
+    let notes_wd = match inotify::add_watch(&fd, &notes, NOTES_EVENTS) {
+        Ok(wd) => wd,
+        Err(e) => {
+            log::warn!("no se puede vigilar {} ({e}): se revisa cada pocos segundos", notes.display());
+            return None;
+        }
+    };
+    let palette = crate::theme::palette_path().and_then(|file| {
+        let dir = file.parent()?.to_owned();
+        let parent = dir.parent()?.to_owned();
+        Some(PalettePaths { file, dir, parent })
+    });
+    let shared = Arc::new(Shared {
+        generation: AtomicU64::new(0),
+        failed: AtomicBool::new(false),
+        views: Mutex::new(Vec::new()),
+        next_id: AtomicU64::new(0),
+    });
+    let thread_shared = shared.clone();
+    let spawned = std::thread::Builder::new()
+        .name("stickynotes-watch".into())
+        .spawn(move || {
+            if let Err(e) = run(&fd, notes_wd, palette, &thread_shared) {
+                log::warn!("dejo de vigilar el disco ({e}): se revisa cada pocos segundos");
+            }
+            thread_shared.failed.store(true, Ordering::Release);
+            thread_shared.wake_all();
+        });
+    spawned.ok().map(|_| shared)
+}
+
+/// Watches the palette's folder if it exists; `None` if it doesn't.
+fn watch_palette_dir(fd: &OwnedFd, palette: &PalettePaths) -> Option<i32> {
+    let flags = NOTES_EVENTS | inotify::WatchFlags::DELETE_SELF;
+    inotify::add_watch(fd, &palette.dir, flags).ok()
+}
+
+fn run(fd: &OwnedFd, notes_wd: i32, palette: Option<PalettePaths>, shared: &Shared) -> rustix::io::Result<()> {
+    let palette_name = palette.as_ref().and_then(|p| p.file.file_name().map(OsStr::to_owned));
+    let palette_dir_name = palette.as_ref().and_then(|p| p.dir.file_name().map(OsStr::to_owned));
+    let mut palette_wd = palette.as_ref().and_then(|p| watch_palette_dir(fd, p));
+    let parent_wd = palette.as_ref().and_then(|p| inotify::add_watch(fd, &p.parent, PARENT_EVENTS).ok());
+
+    let mut buf = [MaybeUninit::<u8>::uninit(); 8192];
+    let mut reader = inotify::Reader::new(fd, &mut buf);
+    let mut relevant = false;
+    loop {
+        let (wd, flags, name) = match reader.next() {
+            Ok(event) => (event.wd(), event.events(), event.file_name().map(|n| OsStr::from_bytes(n.to_bytes()).to_owned())),
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(e) => return Err(e),
+        };
+        let name = name.as_deref();
+        if flags.contains(inotify::ReadFlags::QUEUE_OVERFLOW) {
+            relevant = true;
+        } else if wd == notes_wd {
+            // Notes are `<id>.md`; saving goes through `.<id>.md.tmp`,
+            // which only matters once renamed. `.trash` is the trash.
+            relevant |= name.is_some_and(|n| Path::new(n).extension() == Some(OsStr::new("md")) || n == ".trash");
+        } else if Some(wd) == palette_wd {
+            if flags.contains(inotify::ReadFlags::IGNORED) {
+                // The folder went away; its parent says if it comes back.
+                palette_wd = None;
+                relevant = true;
+            } else {
+                relevant |= name.is_some() && name == palette_name.as_deref();
+            }
+        } else if Some(wd) == parent_wd && name.is_some() && name == palette_dir_name.as_deref() {
+            if let Some(palette) = &palette {
+                palette_wd = watch_palette_dir(fd, palette);
+            }
+            relevant = true;
+        }
+        // One wake-up for everything read at once (a save is a write and a
+        // rename; a sync tool may bring many notes).
+        if relevant && reader.is_buffer_empty() {
+            relevant = false;
+            shared.generation.fetch_add(1, Ordering::AcqRel);
+            shared.wake_all();
+        }
+    }
+}
+
+/// One view's watch on the files: tells it, once per change, to check them.
+pub struct DiskWatch {
+    subscription: Option<u64>,
+    seen: Option<u64>,
+    last_look: Option<Instant>,
+}
+
+impl DiskWatch {
+    pub fn new() -> Self {
+        Self { subscription: None, seen: None, last_look: None }
+    }
+
+    /// Whether the files may have changed since the last call (the first
+    /// call says yes). `ctx` is woken when they change.
+    pub fn changed(&mut self, ctx: &egui::Context) -> bool {
+        if let Some(shared) = shared()
+            && !shared.failed.load(Ordering::Acquire)
+        {
+            if self.subscription.is_none() {
+                let id = shared.next_id.fetch_add(1, Ordering::Relaxed);
+                shared.views.lock().unwrap().push((id, ctx.clone()));
+                self.subscription = Some(id);
+            }
+            // After subscribing: a change from now on wakes this view.
+            let generation = shared.generation.load(Ordering::Acquire);
+            let changed = self.seen != Some(generation);
+            self.seen = Some(generation);
+            return changed;
+        }
+        ctx.request_repaint_after(FALLBACK_EVERY);
+        let due = self.last_look.is_none_or(|t| t.elapsed() >= FALLBACK_EVERY);
+        if due {
+            self.last_look = Some(Instant::now());
+        }
+        due
+    }
+}
+
+impl Drop for DiskWatch {
+    fn drop(&mut self) {
+        if let (Some(id), Some(shared)) = (self.subscription, SHARED.get().and_then(Option::as_ref)) {
+            shared.views.lock().unwrap().retain(|(view, _)| *view != id);
+        }
+    }
+}
