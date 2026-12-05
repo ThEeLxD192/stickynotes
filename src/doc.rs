@@ -2,8 +2,10 @@
 //!
 //! On disk a note is plain markdown. A line holding only an image
 //! (`![alt](path)`, or Obsidian's `![[path]]`) becomes an image block; the
-//! lines between images form text blocks. Blocks are joined with `\n`, so an
-//! unedited note is written back byte for byte.
+//! lines between images form text blocks. Blocks are joined with `\n`, and
+//! an image line keeps its text as written until the image itself changes
+//! (resized), so editing a note never rewrites the images in it: an
+//! Obsidian `![[foto.png]]` stays as it is.
 //!
 //! The editor needs somewhere to type before, between and after images, so
 //! [`Doc::parse`] adds empty "implicit" text blocks where the file has none.
@@ -27,6 +29,11 @@ pub enum Block {
         /// Obsidian's size suffix in the alt text (`![alt|300](p)`):
         /// `300` or `300x200`. Kept as written so unedited notes round-trip.
         size: Option<String>,
+        /// Written as Obsidian's `![[path]]`: stays so when resized.
+        wiki: bool,
+        /// The line as read from the file, written back as long as the
+        /// image is not changed. `None` for images added in the editor.
+        raw: Option<String>,
     },
 }
 
@@ -43,6 +50,15 @@ impl Block {
     }
 }
 
+/// An image to insert, with all an image block holds but its uid.
+struct NewImage {
+    alt: String,
+    path: String,
+    size: Option<String>,
+    wiki: bool,
+    raw: Option<String>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Doc {
     pub blocks: Vec<Block>,
@@ -53,6 +69,7 @@ struct ImageLine {
     alt: String,
     path: String,
     size: Option<String>,
+    wiki: bool,
 }
 
 /// `300` or `300x200`.
@@ -82,6 +99,7 @@ fn parse_image_line(line: &str) -> Option<ImageLine> {
             alt: String::new(),
             path: path.to_owned(),
             size,
+            wiki: true,
         });
     }
     let rest = line.strip_prefix("![")?;
@@ -99,10 +117,17 @@ fn parse_image_line(line: &str) -> Option<ImageLine> {
         alt,
         path: path.replace("%20", " "),
         size,
+        wiki: false,
     })
 }
 
-fn image_markdown(alt: &str, path: &str, size: &Option<String>) -> String {
+fn image_markdown(alt: &str, path: &str, size: &Option<String>, wiki: bool) -> String {
+    if wiki {
+        return match size {
+            Some(size) => format!("![[{path}|{size}]]"),
+            None => format!("![[{path}]]"),
+        };
+    }
     let path = if path.contains(' ') { format!("<{path}>") } else { path.to_owned() };
     match size {
         Some(size) => format!("![{alt}|{size}]({path})"),
@@ -145,7 +170,7 @@ impl Doc {
                 if let Some(lines) = pending.take() {
                     raw.push(Err(lines.join("\n")));
                 }
-                raw.push(Ok(image));
+                raw.push(Ok((image, line)));
                 continue;
             }
             if fence {
@@ -166,13 +191,14 @@ impl Doc {
                     doc.blocks.push(block);
                     previous_was_text = true;
                 }
-                Ok(ImageLine { alt, path, size }) => {
+                Ok((ImageLine { alt, path, size, wiki }, line)) => {
                     if !previous_was_text {
                         let block = doc.text_block(String::new(), true);
                         doc.blocks.push(block);
                     }
                     let uid = doc.uid();
-                    doc.blocks.push(Block::Image { uid, path, alt, size });
+                    let raw = Some(line.to_owned());
+                    doc.blocks.push(Block::Image { uid, path, alt, size, wiki, raw });
                     previous_was_text = false;
                 }
             }
@@ -193,7 +219,10 @@ impl Doc {
                         parts.push(text.clone());
                     }
                 }
-                Block::Image { path, alt, size, .. } => parts.push(image_markdown(alt, path, size)),
+                Block::Image { raw: Some(raw), .. } => parts.push(raw.clone()),
+                Block::Image { path, alt, size, wiki, raw: None, .. } => {
+                    parts.push(image_markdown(alt, path, size, *wiki))
+                }
             }
         }
         parts.join("\n")
@@ -207,17 +236,15 @@ impl Doc {
     /// character `at`. Returns the uid of the text block after the images,
     /// where typing continues.
     pub fn insert_images(&mut self, index: usize, at: usize, images: Vec<(String, String)>) -> u64 {
-        let images = images.into_iter().map(|(alt, path)| (alt, path, None)).collect();
+        let images = images
+            .into_iter()
+            .map(|(alt, path)| NewImage { alt, path, size: None, wiki: false, raw: None })
+            .collect();
         self.insert_image_blocks(index, at, images)
     }
 
-    /// Like [`Self::insert_images`], with each image's size suffix.
-    fn insert_image_blocks(
-        &mut self,
-        index: usize,
-        at: usize,
-        images: Vec<(String, String, Option<String>)>,
-    ) -> u64 {
+    /// Like [`Self::insert_images`], with all of each image.
+    fn insert_image_blocks(&mut self, index: usize, at: usize, images: Vec<NewImage>) -> u64 {
         let (before, after) = match &self.blocks[index] {
             Block::Text { text, .. } => {
                 let split = text.char_indices().nth(at).map_or(text.len(), |(b, _)| b);
@@ -234,9 +261,9 @@ impl Doc {
         let first = self.text_block(before, before_implicit);
         let mut new_blocks = vec![first];
         let count = images.len();
-        for (n, (alt, path, size)) in images.into_iter().enumerate() {
+        for (n, NewImage { alt, path, size, wiki, raw }) in images.into_iter().enumerate() {
             let uid = self.uid();
-            new_blocks.push(Block::Image { uid, path, alt, size });
+            new_blocks.push(Block::Image { uid, path, alt, size, wiki, raw });
             if n + 1 < count {
                 let between = self.text_block(String::new(), true);
                 new_blocks.push(between);
@@ -281,7 +308,7 @@ impl Doc {
     /// `target`. Returns the uid of the text block after its new place, or
     /// `None` if the image stays where it is.
     pub fn move_image(&mut self, from: usize, target: u64, at: usize) -> Option<u64> {
-        let Some(Block::Image { alt, path, size, .. }) = self.blocks.get(from).cloned() else {
+        let Some(Block::Image { alt, path, size, wiki, raw, .. }) = self.blocks.get(from).cloned() else {
             return None;
         };
         let (Some(Block::Text { uid: before_uid, text: before, .. }), Some(after)) =
@@ -307,13 +334,19 @@ impl Doc {
             (target, at)
         };
         let index = self.index_of(target)?;
-        Some(self.insert_image_blocks(index, at, vec![(alt, path, size)]))
+        // Moved as written: its line goes along unchanged.
+        Some(self.insert_image_blocks(index, at, vec![NewImage { alt, path, size, wiki, raw }]))
     }
 
     /// Sets an image's width (Obsidian's `|300`); `None` = natural size.
     pub fn set_image_width(&mut self, uid: u64, width: Option<u32>) {
-        if let Some(Block::Image { size, .. }) = self.blocks.iter_mut().find(|b| b.uid() == uid) {
-            *size = width.map(|w| w.to_string());
+        if let Some(Block::Image { size, raw, .. }) = self.blocks.iter_mut().find(|b| b.uid() == uid) {
+            let new = width.map(|w| w.to_string());
+            if *size != new {
+                *size = new;
+                // Changed: written anew, in the same style (wiki or not).
+                *raw = None;
+            }
         }
     }
 }
@@ -349,12 +382,37 @@ mod tests {
             "![[foto.png]]\ntexto",
             "![con espacio](<mis fotos/a.png>)",
             "![foto|300](a.png)\n![|300x200](b.png)\n![a|b](c.png)",
+            // Written by others: kept exactly as they are.
+            "![[foto.png|300]]",
+            "  ![](a.png)  \ntexto",
+            "![](a.png \"título\")",
+            "![](mis%20fotos/a.png)",
+            "uno\r\n![](a.png)\r\ndos\r\n",
         ] {
             let doc = Doc::parse(md);
             let back = doc.to_markdown();
-            let expected = md.replace("![[foto.png]]", "![](foto.png)");
-            assert_eq!(back, expected, "round trip of {md:?} via {}", kinds(&doc));
+            assert_eq!(back, md, "round trip of {md:?} via {}", kinds(&doc));
         }
+    }
+
+    #[test]
+    fn editing_text_keeps_image_lines_as_written() {
+        let mut doc = Doc::parse("hola\n![[foto.png]]\n![](a.png \"t\")");
+        if let Block::Text { text, .. } = &mut doc.blocks[0] {
+            text.push_str(" mundo");
+        }
+        assert_eq!(doc.to_markdown(), "hola mundo\n![[foto.png]]\n![](a.png \"t\")");
+
+        // Resized: written anew, in its own style.
+        let uid = doc.blocks[1].uid();
+        doc.set_image_width(uid, Some(300));
+        assert!(doc.to_markdown().contains("\n![[foto.png|300]]\n"));
+
+        // Moved: the line goes along as it was.
+        let mut doc = Doc::parse("uno\n![[foto.png]]\ndos");
+        let last = doc.blocks[2].uid();
+        doc.move_image(1, last, 3).unwrap();
+        assert_eq!(doc.to_markdown(), "uno\ndos\n![[foto.png]]");
     }
 
     #[test]

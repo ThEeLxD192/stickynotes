@@ -275,6 +275,10 @@ impl DesktopNote {
             Ok(false) => {}
             Err(e) => self.error = Some(e),
         }
+        if disk_changed {
+            store.forget_lookups();
+            session.editor.files_changed(ctx);
+        }
         if disk_changed && session.check(store) == DiskChange::Deleted {
             self.session = None;
             self.missing = true;

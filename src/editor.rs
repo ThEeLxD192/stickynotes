@@ -171,6 +171,12 @@ impl Editor {
         Id::unique(("stickynotes-text", &self.note_id, uid))
     }
 
+    /// Files in the notes folder changed: images edited elsewhere are
+    /// shown anew.
+    pub fn files_changed(&mut self, ctx: &egui::Context) {
+        self.images.refresh(ctx);
+    }
+
     pub fn ui(&mut self, ui: &mut egui::Ui, store: &Store, colors: &Colors) -> EditorOutput {
         let mut out = EditorOutput::default();
         let ctx = ui.ctx().clone();
@@ -354,7 +360,7 @@ impl Editor {
                         },
                     );
                 }
-                Block::Image { path, alt, size, .. } => {
+                Block::Image { path, alt, size, raw, .. } => {
                     let file = store.resolve(path);
                     let selected = self.selected_image == Some(uid);
                     let width = crate::doc::size_width(size);
@@ -363,6 +369,8 @@ impl Editor {
                     self.layouts.insert(uid, BlockLayout::Image { rect: response.rect });
                     if let Some(width) = shown.resized_to {
                         *size = Some(width.to_string());
+                        // Changed: written anew (see `doc.rs`).
+                        *raw = None;
                         out.changed = true;
                         group = Some(uid);
                         self.select_image(&ctx, uid);

@@ -4,9 +4,13 @@
 //! Layout: `$XDG_DATA_HOME/stickynotes/notes/<id>.md`. Deleted notes are moved
 //! to `notes/.trash/`, which Obsidian also uses and hides.
 
+use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::PathBuf;
+use std::sync::Mutex;
+use std::time::Duration;
+use std::time::Instant;
 use std::time::SystemTime;
 
 #[derive(Clone, Debug)]
@@ -22,6 +26,18 @@ pub struct NoteMeta {
     pub created: SystemTime,
     /// The whole text, for searching.
     pub text: String,
+    /// `title` and `text` folded (see [`fold`]): searching compares with
+    /// these instead of folding every note on every frame.
+    pub folded_title: String,
+    pub folded_text: String,
+}
+
+impl NoteMeta {
+    /// Updates the folded copies after `title` or `text` changed.
+    pub fn refold(&mut self) {
+        self.folded_title = fold(&self.title);
+        self.folded_text = fold(&self.text);
+    }
 }
 
 /// What a note file looked like when it was last read or written: if it
@@ -44,7 +60,13 @@ pub struct TrashedNote {
 
 pub struct Store {
     dir: PathBuf,
+    /// Where bare file names (`![[foto.png]]`) were found in the folder,
+    /// or that they weren't and when that was checked.
+    found: Mutex<HashMap<String, (Option<PathBuf>, Instant)>>,
 }
+
+/// A bare name not found is looked for again after this long.
+const LOOK_AGAIN_AFTER: Duration = Duration::from_secs(5);
 
 impl Store {
     pub fn open() -> io::Result<Self> {
@@ -63,7 +85,7 @@ impl Store {
 
     pub fn at(dir: PathBuf) -> io::Result<Self> {
         fs::create_dir_all(&dir)?;
-        Ok(Self { dir })
+        Ok(Self { dir, found: Mutex::new(HashMap::new()) })
     }
 
     fn path(&self, id: &str) -> PathBuf {
@@ -102,14 +124,18 @@ impl Store {
                 continue;
             }
             let text = fs::read_to_string(&path).unwrap_or_default();
-            notes.push(NoteMeta {
+            let mut note = NoteMeta {
                 id: id.to_owned(),
                 title: title_of(&text),
                 modified,
                 len,
                 created: created_from_id(id).unwrap_or(modified),
                 text,
-            });
+                folded_title: String::new(),
+                folded_text: String::new(),
+            };
+            note.refold();
+            notes.push(note);
         }
         notes.sort_by(|a, b| b.modified.cmp(&a.modified));
         Ok(notes)
@@ -138,8 +164,18 @@ impl Store {
     /// never leaves a half-written note.
     pub fn save(&self, id: &str, text: &str) -> io::Result<()> {
         let tmp = self.dir.join(format!(".{id}.md.tmp"));
-        fs::write(&tmp, text)?;
-        fs::rename(&tmp, self.path(id))
+        let result = (|| {
+            let mut file = fs::File::create(&tmp)?;
+            io::Write::write_all(&mut file, text.as_bytes())?;
+            // On disk before the rename: a power cut right after it must
+            // not leave an empty note in place of the old one.
+            file.sync_all()?;
+            fs::rename(&tmp, self.path(id))
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        result
     }
 
     /// Creates an empty note and returns its id (its creation time).
@@ -265,9 +301,30 @@ impl Store {
         self.dir.join(ATTACHMENTS).join(id)
     }
 
-    /// Where an image path written in a note points to.
+    /// Files moved or appeared: bare names are looked for again.
+    pub fn forget_lookups(&self) {
+        self.found.lock().unwrap().clear();
+    }
+
+    /// Where an image path written in a note points to: relative to the
+    /// notes folder. A bare file name (Obsidian's `![[foto.png]]`) that is
+    /// not at the top is looked for in the whole folder, as Obsidian does:
+    /// the match with the shortest path wins. Lookups are remembered (this
+    /// runs every frame).
     pub fn resolve(&self, path_in_note: &str) -> PathBuf {
-        self.dir.join(path_in_note)
+        let direct = self.dir.join(path_in_note);
+        if path_in_note.contains('/') || path_in_note.is_empty() {
+            return direct;
+        }
+        let mut found = self.found.lock().unwrap();
+        match found.get(path_in_note) {
+            Some((Some(path), _)) => return path.clone(),
+            Some((None, at)) if at.elapsed() < LOOK_AGAIN_AFTER => return direct,
+            _ => {}
+        }
+        let path = if direct.is_file() { Some(direct.clone()) } else { find_by_name(&self.dir, path_in_note) };
+        found.insert(path_in_note.to_owned(), (path.clone(), Instant::now()));
+        path.unwrap_or(direct)
     }
 
     /// Stores image bytes for a note; returns the path to write in it.
@@ -336,6 +393,38 @@ pub fn write_state(name: &str, bytes: &[u8]) {
     }
 }
 
+/// The file called `name` closest to the top of `dir`, skipping hidden
+/// folders (`.trash`, `.obsidian`, `.git`).
+fn find_by_name(dir: &std::path::Path, name: &str) -> Option<PathBuf> {
+    let mut level = vec![dir.to_owned()];
+    while !level.is_empty() {
+        let mut next = Vec::new();
+        let mut files = Vec::new();
+        for folder in &level {
+            let Ok(entries) = fs::read_dir(folder) else { continue };
+            for entry in entries.flatten() {
+                let file_name = entry.file_name();
+                if file_name.to_str().is_some_and(|n| n.starts_with('.')) {
+                    continue;
+                }
+                let Ok(kind) = entry.file_type() else { continue };
+                if kind.is_dir() {
+                    next.push(entry.path());
+                } else if file_name == name {
+                    files.push(entry.path());
+                }
+            }
+        }
+        if !files.is_empty() {
+            files.sort();
+            return files.into_iter().next();
+        }
+        next.sort();
+        level = next;
+    }
+    None
+}
+
 /// `base`, or `base_2`, `base_3`... the first one `free` accepts.
 fn free_name(base: &str, free: impl Fn(&str) -> bool) -> String {
     let mut name = base.to_owned();
@@ -380,6 +469,25 @@ fn sanitize(stem: &str) -> String {
         .collect();
     let clean = clean.trim_matches('-');
     if clean.is_empty() { "imagen".to_owned() } else { clean.chars().take(60).collect() }
+}
+
+/// Lowercase without accents, for searching: "Canción" finds "cancion".
+/// Keeps line breaks where they were: line `n` of the result is line `n`
+/// of `s`.
+pub fn fold(s: &str) -> String {
+    s.chars()
+        .flat_map(char::to_lowercase)
+        .map(|c| match c {
+            'á' | 'à' | 'ä' | 'â' | 'ã' => 'a',
+            'é' | 'è' | 'ë' | 'ê' => 'e',
+            'í' | 'ì' | 'ï' | 'î' => 'i',
+            'ó' | 'ò' | 'ö' | 'ô' | 'õ' => 'o',
+            'ú' | 'ù' | 'ü' | 'û' => 'u',
+            'ñ' => 'n',
+            'ç' => 'c',
+            c => c,
+        })
+        .collect()
 }
 
 /// The first non-empty line, without markdown heading marks.
@@ -455,6 +563,22 @@ mod tests {
         std::fs::remove_file(dir.join("a.md")).unwrap();
         let notes = store.list_reusing(&notes).unwrap();
         assert!(notes.iter().all(|n| n.id != "a"), "deleted: gone");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn bare_names_are_found_anywhere_like_obsidian() {
+        let (store, dir) = scratch_store("resolve");
+        std::fs::create_dir_all(dir.join("attachments/x/sub")).unwrap();
+        std::fs::create_dir_all(dir.join(".trash")).unwrap();
+        std::fs::write(dir.join("attachments/x/sub/foto.png"), "a").unwrap();
+        std::fs::write(dir.join("attachments/x/foto.png"), "b").unwrap();
+        std::fs::write(dir.join(".trash/otra.png"), "c").unwrap();
+        assert_eq!(store.resolve("foto.png"), dir.join("attachments/x/foto.png"), "shortest path wins");
+        assert_eq!(store.resolve("otra.png"), dir.join("otra.png"), "hidden folders are skipped");
+        assert_eq!(store.resolve("attachments/x/sub/foto.png"), dir.join("attachments/x/sub/foto.png"));
+        std::fs::write(dir.join("foto.png"), "d").unwrap();
+        assert_eq!(store.resolve("foto.png"), dir.join("attachments/x/foto.png"), "remembered");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

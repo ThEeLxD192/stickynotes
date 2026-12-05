@@ -11,6 +11,7 @@ use crate::session::Session;
 use crate::store::NoteMeta;
 use crate::store::Store;
 use crate::store::TrashedNote;
+use crate::store::fold;
 use crate::theme::Colors;
 use crate::theme::ThemeWatcher;
 use crate::watch::DiskWatch;
@@ -201,6 +202,7 @@ impl NotesApp {
             meta.title = session.editor.title();
             meta.modified = SystemTime::now();
             meta.text = session.editor.doc.to_markdown();
+            meta.refold();
         }
         if let Some(store) = &self.store {
             self.dir_stamp = store.dir_stamp();
@@ -335,12 +337,12 @@ impl NotesApp {
         let mut notes: Vec<&NoteMeta> = self
             .notes
             .iter()
-            .filter(|n| query.is_empty() || fold(&n.title).contains(&query) || fold(&n.text).contains(&query))
+            .filter(|n| query.is_empty() || n.folded_title.contains(&query) || n.folded_text.contains(&query))
             .collect();
         match self.prefs.sort {
             Sort::Modified => notes.sort_by_key(|n| std::cmp::Reverse(n.modified)),
             Sort::Created => notes.sort_by_key(|n| std::cmp::Reverse(n.created)),
-            Sort::Title => notes.sort_by_cached_key(|n| fold(&n.title)),
+            Sort::Title => notes.sort_by(|a, b| a.folded_title.cmp(&b.folded_title)),
         }
         let pin_rank = |n: &NoteMeta| self.prefs.pinned.iter().position(|p| *p == n.id).unwrap_or(usize::MAX);
         notes.sort_by_key(|n| pin_rank(n));
@@ -415,8 +417,12 @@ impl NotesApp {
                 Ok(wrote) => saved = wrote,
                 Err(e) => self.error = Some(e),
             }
-            if disk_changed && session.check(store) == DiskChange::Deleted {
-                deleted = true;
+            if disk_changed {
+                store.forget_lookups();
+                session.editor.files_changed(ctx);
+                if session.check(store) == DiskChange::Deleted {
+                    deleted = true;
+                }
             }
         }
         if saved {
@@ -713,7 +719,7 @@ impl NotesApp {
                 let pinned = self.prefs.pinned.contains(&note.id);
                 let on_desktop = self.desktop.contains(&note.id);
                 let snippet = (!query.is_empty() && !fold(&title).contains(&query))
-                    .then(|| snippet(&note.text, &query))
+                    .then(|| snippet(&note.text, &note.folded_text, &query))
                     .flatten();
                 let fill = if selected { colors.card_active } else { colors.card };
                 let response = egui::Frame::new()
@@ -738,7 +744,7 @@ impl NotesApp {
                             );
                         }
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new(relative_time(note.modified)).small().color(colors.text_weak));
+                            ui.label(RichText::new(relative_time(ui.ctx(), note.modified)).small().color(colors.text_weak));
                             if on_desktop {
                                 ui.label(RichText::new("· en el escritorio").small().color(colors.accent));
                             }
@@ -799,7 +805,7 @@ impl NotesApp {
                         ui.set_width(ui.available_width());
                         ui.add(egui::Label::new(RichText::new(&note.title).color(colors.text_weak)).truncate());
                         ui.label(
-                            RichText::new(format!("borrada {}", relative_time(note.trashed)))
+                            RichText::new(format!("borrada {}", relative_time(ui.ctx(), note.trashed)))
                                 .small()
                                 .color(colors.text_weak),
                         );
@@ -950,26 +956,11 @@ pub fn md_style(colors: &Colors) -> markdown::MdStyle {
     }
 }
 
-/// Lowercase without accents, for searching: "Canción" finds "cancion".
-fn fold(s: &str) -> String {
-    s.chars()
-        .flat_map(char::to_lowercase)
-        .map(|c| match c {
-            'á' | 'à' | 'ä' | 'â' | 'ã' => 'a',
-            'é' | 'è' | 'ë' | 'ê' => 'e',
-            'í' | 'ì' | 'ï' | 'î' => 'i',
-            'ó' | 'ò' | 'ö' | 'ô' | 'õ' => 'o',
-            'ú' | 'ù' | 'ü' | 'û' => 'u',
-            'ñ' => 'n',
-            'ç' => 'c',
-            c => c,
-        })
-        .collect()
-}
-
 /// The first line of `text` that has `query` (already folded), shortened.
-fn snippet(text: &str, query: &str) -> Option<String> {
-    let line = text.lines().find(|l| fold(l).contains(query))?.trim();
+/// `folded` is `text` folded: it has the same lines.
+fn snippet(text: &str, folded: &str, query: &str) -> Option<String> {
+    let index = folded.lines().position(|l| l.contains(query))?;
+    let line = text.lines().nth(index)?.trim();
     let mut out: String = line.chars().take(80).collect();
     if line.chars().count() > 80 {
         out.push('…');
@@ -977,8 +968,19 @@ fn snippet(text: &str, query: &str) -> Option<String> {
     Some(out)
 }
 
-pub fn relative_time(t: SystemTime) -> String {
+/// "hace 3 min"... Asks `ctx` for a frame when the text will change: the
+/// list has no timer of its own, and would keep saying "hace un momento".
+pub fn relative_time(ctx: &egui::Context, t: SystemTime) -> String {
     let secs = SystemTime::now().duration_since(t).map(|d| d.as_secs()).unwrap_or(0);
+    let next_change = match secs {
+        0..60 => Some(60),
+        60..3600 => Some((secs / 60 + 1) * 60),
+        3600..86400 => Some((secs / 3600 + 1) * 3600),
+        _ => None,
+    };
+    if let Some(next) = next_change {
+        ctx.request_repaint_after(Duration::from_secs(next - secs));
+    }
     match secs {
         0..60 => "hace un momento".to_owned(),
         60..3600 => format!("hace {} min", secs / 60),
@@ -1134,7 +1136,8 @@ mod tests {
         assert_eq!(h.ids(), vec!["b"]);
         h.app.search = "camara".into();
         assert_eq!(h.ids(), vec!["c"], "the text is searched too");
-        assert_eq!(snippet("# Viaje\nllevar la cámara", "camara").as_deref(), Some("llevar la cámara"));
+        let text = "# Viaje\nllevar la cámara";
+        assert_eq!(snippet(text, &fold(text), "camara").as_deref(), Some("llevar la cámara"));
         h.app.search.clear();
 
         h.app.prefs.sort = Sort::Title;

@@ -19,6 +19,7 @@ wayland-protocols-wlr = "0.3.12"
 raw-window-handle = "0.6.2"
 pollster = "0.4"
 rustix = { version = "1", features = ["event", "fs"] }
+libc = "0.2"
 
 # App
 log = "0.4"

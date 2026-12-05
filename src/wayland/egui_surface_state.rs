@@ -24,8 +24,14 @@ use std::ops::DerefMut;
 use std::time::Duration;
 use std::time::Instant;
 use wayland_client::Proxy;
+use wayland_client::protocol::wl_output::WlOutput;
 use wayland_client::protocol::wl_surface::WlSurface;
 use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
+
+/// Frame rate until the monitor is known, or if it reports none.
+const DEFAULT_REFRESH: f32 = 60.0;
+const MIN_REFRESH: f32 = 20.0;
+const MAX_REFRESH: f32 = 500.0;
 
 /// Surface-specific EGUI state
 pub struct EguiSurfaceState<T: Into<Kind> + Clone> {
@@ -49,6 +55,9 @@ pub struct EguiSurfaceState<T: Into<Kind> + Clone> {
     pointer_inside: bool,
     /// The cursor last set while the pointer is inside (`None`: set it again).
     cursor_sent: Option<egui::CursorIcon>,
+    /// Monitors the surface is on: it draws at the fastest one's refresh
+    /// rate (a fixed 60 looks choppy on a 144 or 240 Hz monitor).
+    outputs: Vec<WlOutput>,
     egui_context: Context,
     frame_scheduler: FrameScheduler,
 }
@@ -94,6 +103,7 @@ impl<T: Into<Kind> + Clone> EguiSurfaceState<T> {
             has_keyboard_focus: false,
             pointer_inside: false,
             cursor_sent: None,
+            outputs: Vec::new(),
             egui_context,
             frame_scheduler,
         }
@@ -158,13 +168,23 @@ impl<T: Into<Kind> + Clone> EguiSurfaceState<T> {
             self.renderer.resume();
         }
 
-        self.frame_scheduler.set_fps_target(
-            if window_state.map_or(false, |state| state.contains(WindowState::SUSPENDED)) {
-                0.05 // 0.0001
-            } else {
-                60.0
-            },
-        );
+        self.update_refresh(app);
+    }
+
+    /// Paces frames to the refresh rate of the monitors the surface is on.
+    fn update_refresh(&mut self, app: &Application) {
+        let refresh = self
+            .outputs
+            .iter()
+            .filter_map(|output| app.output_state.info(output))
+            .filter_map(|info| info.modes.iter().find(|m| m.current).map(|m| m.refresh_rate))
+            .max()
+            // In mHz; a broken value falls back to the default.
+            .map(|mhz| mhz as f32 / 1000.0)
+            .filter(|hz| (MIN_REFRESH..=MAX_REFRESH).contains(hz))
+            .unwrap_or(DEFAULT_REFRESH);
+        self.input_state.set_refresh(refresh);
+        self.frame_scheduler.set_fps_target(if self.suspended { 0.05 } else { refresh });
     }
 
     fn resize_viewport(&mut self, app: &Application, width: u32, height: u32) {
@@ -414,6 +434,18 @@ impl<T: Into<Kind> + Clone> EguiSurfaceState<T> {
                     self.render(ui);
                     self.request_dispatch_frame(app);
                 }
+                WaylandEvent::SurfaceEnteredOutput(_, output) => {
+                    if !self.outputs.contains(output) {
+                        self.outputs.push(output.clone());
+                    }
+                    self.update_refresh(app);
+                }
+                WaylandEvent::SurfaceLeftOutput(_, output) => {
+                    self.outputs.retain(|o| o != output);
+                    self.update_refresh(app);
+                }
+                // A monitor changed mode (its refresh rate may be new).
+                WaylandEvent::OutputUpdated(_) => self.update_refresh(app),
                 WaylandEvent::Frame(_, _) => {
                     self.process_egui_frame(ui);
                     self.update_cursor(app);

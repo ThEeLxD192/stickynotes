@@ -53,6 +53,8 @@ use smithay_client_toolkit::subcompositor::SubcompositorState;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::thread::JoinHandle;
 use wayland_backend::client::ObjectId;
 use wayland_backend::client::WaylandError;
@@ -223,6 +225,8 @@ pub struct Application {
     last_input_serial: u32,
     dispatcher: Option<InternalDispatcherThread>,
     dispatch_fn: Arc<dyn Fn(DispatchToken) + Send + Sync + 'static>,
+    /// The connection to the compositor is gone (it quit or crashed).
+    disconnected: Arc<AtomicBool>,
 }
 
 impl Application {
@@ -290,7 +294,14 @@ impl Application {
             last_input_serial: 0,
             dispatcher: None,
             dispatch_fn: Arc::new(dispatch_fn),
+            disconnected: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// The compositor is gone: nothing can be shown any more, and the
+    /// Wayland objects must not be used.
+    pub fn is_disconnected(&self) -> bool {
+        self.disconnected.load(Ordering::Acquire)
     }
 
     pub fn take_wayland_events(&mut self) -> Vec<WaylandEvent> {
@@ -340,8 +351,12 @@ impl Application {
     pub fn run_dispatcher(&mut self) {
         let event_queue = self.event_queue.take().expect("Event queue already used");
         let dispatch_fn = self.dispatch_fn.clone();
-        let mut dispatcher =
-            InternalDispatcherThread::new(self.conn.clone(), event_queue, dispatch_fn);
+        let mut dispatcher = InternalDispatcherThread::new(
+            self.conn.clone(),
+            event_queue,
+            dispatch_fn,
+            self.disconnected.clone(),
+        );
         dispatcher.start_thread();
         self.dispatcher = Some(dispatcher);
     }
@@ -354,7 +369,7 @@ impl Application {
         // 1. External events emitted via WaylandEventEmitter (they don't need to
         //    trigger dispatching)
         // 2. Events coming from Wayland connection
-        if !token.from_wayland() {
+        if !token.from_wayland() || self.is_disconnected() {
             self.wayland_events.lock().unwrap().drain(..).collect()
         } else {
             if let Some(mut dispatcher) = self.dispatcher.take() {
@@ -429,6 +444,7 @@ struct InternalDispatcherThread {
     count_reader: Option<std::sync::mpsc::Receiver<Option<usize>>>,
     count_sender: std::sync::mpsc::Sender<Option<usize>>,
     dispatch_fn: Option<Arc<dyn Fn(DispatchToken) + Sync + Send + 'static>>,
+    disconnected: Arc<AtomicBool>,
     #[allow(dead_code)]
     reader_thread: Option<JoinHandle<()>>,
 }
@@ -438,6 +454,7 @@ impl InternalDispatcherThread {
         conn: Connection,
         event_queue: EventQueue<Application>,
         dispatch_fn: Arc<dyn Fn(DispatchToken) + Sync + Send + 'static>,
+        disconnected: Arc<AtomicBool>,
     ) -> Self {
         let (count_sender, count_reader) = std::sync::mpsc::channel::<Option<usize>>();
         InternalDispatcherThread {
@@ -446,6 +463,7 @@ impl InternalDispatcherThread {
             count_sender,
             count_reader: Some(count_reader),
             dispatch_fn: Some(dispatch_fn),
+            disconnected,
             reader_thread: None,
         }
     }
@@ -455,6 +473,7 @@ impl InternalDispatcherThread {
         let count_reader = self.count_reader.take().expect("Count reader missing");
         let dispatch_fn = self.dispatch_fn.take().expect("Dispatch function missing");
         let conn = self.conn.take().expect("Connection missing");
+        let disconnected = self.disconnected.clone();
 
         self.reader_thread = Some(std::thread::spawn(move || {
             // Initial trigger dispatching
@@ -472,7 +491,12 @@ impl InternalDispatcherThread {
                         break;
                     }
                     Err(InternalDispatcherError::WaylandError(e)) => {
-                        eprintln!("Error in Wayland reader thread: {:?}", e);
+                        // The compositor quit or crashed. Tell the main loop,
+                        // or it would wait forever and keep the
+                        // single-instance socket of a dead app.
+                        log::error!("conexión con Wayland perdida: {e:?}");
+                        disconnected.store(true, Ordering::Release);
+                        (dispatch_fn)(DispatchToken::external());
                         break;
                     }
                 }
@@ -522,11 +546,18 @@ impl InternalDispatcherThread {
 
     /// Dispatch pending events, and return collected Wayland events
     pub(crate) fn dispatch_pending(&mut self, app: &mut Application) -> Vec<WaylandEvent> {
-        let count = self
-            .event_queue
-            .dispatch_pending(app)
-            .expect("Wayland dispatch failed");
-        let _ = self.count_sender.send(Some(count));
+        match self.event_queue.dispatch_pending(app) {
+            Ok(count) => {
+                let _ = self.count_sender.send(Some(count));
+            }
+            Err(e) => {
+                // A protocol error ends the connection: leave saving
+                // instead of panicking with unsaved notes.
+                log::error!("error de Wayland: {e:?}");
+                self.disconnected.store(true, Ordering::Release);
+                let _ = self.count_sender.send(None);
+            }
+        }
         app.take_wayland_events()
     }
 }

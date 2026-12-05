@@ -29,6 +29,8 @@ pub struct WaylandToEguiInput {
     screen_width: u32,
     screen_height: u32,
     start_time: Instant,
+    /// The monitor's refresh rate: egui steps animations by its frame time.
+    refresh: f32,
     /// Ctrl+V was pressed: the clipboard must be read.
     paste_requested: bool,
     /// Text egui asked to copy.
@@ -48,6 +50,7 @@ impl WaylandToEguiInput {
             screen_width: 256,
             screen_height: 256,
             start_time: Instant::now(),
+            refresh: 60.0,
             paste_requested: false,
             copied_text: None,
             last_key_utf8: None,
@@ -185,6 +188,10 @@ impl WaylandToEguiInput {
         };
     }
 
+    pub fn set_refresh(&mut self, hz: f32) {
+        self.refresh = hz;
+    }
+
     pub fn take_raw_input(&mut self) -> RawInput {
         let events = std::mem::take(&mut self.events);
         RawInput {
@@ -193,7 +200,7 @@ impl WaylandToEguiInput {
                 egui::vec2(self.screen_width as f32, self.screen_height as f32),
             )),
             time: Some(self.start_time.elapsed().as_secs_f64()),
-            predicted_dt: 1.0 / 60.0,
+            predicted_dt: 1.0 / self.refresh,
             events,
             hovered_files: self.hovered_files.clone(),
             dropped_files: Vec::new(),

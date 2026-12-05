@@ -525,6 +525,49 @@ impl Shell {
     }
 }
 
+/// SIGTERM (logout, shutdown, uwsm or systemd stopping the app), SIGINT
+/// and SIGHUP end the app as `stickynotes quit` does: saving the notes
+/// first. Without this the process dies on the spot, and whatever was typed
+/// in the last moment (autosave waits for a pause) is lost.
+///
+/// The signals are blocked in this thread, and so in every thread started
+/// after it, and one thread waits for them with `sigwait`: no handler runs
+/// in the middle of other code. Child processes (wl-copy, xdg-open) start
+/// with no signals blocked: `std::process::Command` resets the mask.
+/// A second signal while saving exits at once.
+fn quit_on_signals(on_signal: impl Fn() + Send + 'static) {
+    // SAFETY: plain libc calls on a sigset_t owned here; `sigemptyset`
+    // initializes it before any other use.
+    let set = unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+            libc::sigaddset(&mut set, signal);
+        }
+        if libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut()) != 0 {
+            log::warn!("no se pueden capturar las señales: al cerrar sesión no se guarda lo último escrito");
+            return;
+        }
+        set
+    };
+    std::thread::spawn(move || {
+        let mut received = 0;
+        loop {
+            let mut signal = 0;
+            // SAFETY: `set` is initialized and outlives the call.
+            if unsafe { libc::sigwait(&set, &mut signal) } != 0 {
+                continue;
+            }
+            received += 1;
+            if received > 1 {
+                std::process::exit(128 + signal);
+            }
+            log::info!("señal {signal}: guardando y saliendo");
+            on_signal();
+        }
+    });
+}
+
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
 
@@ -595,6 +638,11 @@ fn main() {
     }
 
     let (tx, rx) = std::sync::mpsc::channel::<LoopEvent>();
+    // Before any other thread starts: they inherit the blocked signals.
+    let signal_tx = tx.clone();
+    quit_on_signals(move || {
+        let _ = signal_tx.send(LoopEvent::Command(Command::Quit));
+    });
     let wayland_tx = tx.clone();
     let mut app = Application::new(move |token| {
         let _ = wayland_tx.send(LoopEvent::Wayland(token));
@@ -625,6 +673,7 @@ fn main() {
         command => shell.on_command(command),
     }
 
+    let mut disconnected = false;
     while shell.alive() {
         // Until the desktop notes are up, wake up now and then to check.
         let event = if shell.desktop_shown {
@@ -640,6 +689,12 @@ fn main() {
             }
         };
         let Some(event) = event else { break };
+        if shell.app.is_disconnected() {
+            // Hyprland quit or crashed: save and leave, so the next start
+            // isn't handed to an instance that can't show anything.
+            disconnected = true;
+            break;
+        }
         match event {
             LoopEvent::Wayland(token) => shell.on_wayland(token),
             LoopEvent::Command(command) => shell.on_command(command),
@@ -649,5 +704,5 @@ fn main() {
     shell.save_all();
     drop(server);
     // The Wayland reader thread is blocked in a read; leave without joining it.
-    std::process::exit(0);
+    std::process::exit(if disconnected { 1 } else { 0 });
 }

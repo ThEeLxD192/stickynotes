@@ -1,16 +1,18 @@
 //! Noticing files changed on disk without looking every few seconds.
 //!
-//! One thread waits on inotify for the notes folder and the wallpaper
-//! palette. When something there changes it counts a new generation and asks
-//! every view for a frame; in that frame each view sees the new generation
-//! and checks what it shows (the open note's stamp, the list, the palette).
-//! While nothing changes, nothing wakes up.
+//! One thread waits on inotify for the notes folder (with its subfolders,
+//! for images) and the wallpaper palette. When something there changes it
+//! counts a new generation and asks every view for a frame; in that frame
+//! each view sees the new generation and checks what it shows (the open
+//! note's stamp, the list, its images, the palette). While nothing changes,
+//! nothing wakes up.
 //!
 //! Without inotify (or if its thread stops), views go back to checking every
 //! few seconds.
 
 use rustix::fs::inotify;
 use rustix::fd::OwnedFd;
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::mem::MaybeUninit;
 use std::os::unix::ffi::OsStrExt;
@@ -105,7 +107,7 @@ fn start() -> Option<Arc<Shared>> {
     let spawned = std::thread::Builder::new()
         .name("stickynotes-watch".into())
         .spawn(move || {
-            if let Err(e) = run(&fd, notes_wd, palette, &thread_shared) {
+            if let Err(e) = run(&fd, notes_wd, &notes, palette, &thread_shared) {
                 log::warn!("dejo de vigilar el disco ({e}): se revisa cada pocos segundos");
             }
             thread_shared.failed.store(true, Ordering::Release);
@@ -120,7 +122,41 @@ fn watch_palette_dir(fd: &OwnedFd, palette: &PalettePaths) -> Option<i32> {
     inotify::add_watch(fd, &palette.dir, flags).ok()
 }
 
-fn run(fd: &OwnedFd, notes_wd: i32, palette: Option<PalettePaths>, shared: &Shared) -> rustix::io::Result<()> {
+/// Hidden folders (`.trash`, `.obsidian`, `.git`) are not watched.
+fn is_hidden(name: &OsStr) -> bool {
+    name.as_bytes().starts_with(b".")
+}
+
+/// Watches the subfolders of `dir`, and theirs, for images.
+fn watch_subfolders(fd: &OwnedFd, dir: &Path, folders: &mut HashMap<i32, PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        if is_hidden(&entry.file_name()) || !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let path = entry.path();
+        if let Ok(wd) = inotify::add_watch(fd, &path, NOTES_EVENTS) {
+            folders.insert(wd, path.clone());
+        }
+        watch_subfolders(fd, &path, folders);
+    }
+}
+
+fn is_image(name: &OsStr) -> bool {
+    crate::clipboard::is_image_file(Path::new(name))
+}
+
+fn run(
+    fd: &OwnedFd,
+    notes_wd: i32,
+    notes: &Path,
+    palette: Option<PalettePaths>,
+    shared: &Shared,
+) -> rustix::io::Result<()> {
+    // Subfolders of the notes folder (attachments): images change there.
+    let mut folders = HashMap::new();
+    watch_subfolders(fd, notes, &mut folders);
+
     let palette_name = palette.as_ref().and_then(|p| p.file.file_name().map(OsStr::to_owned));
     let palette_dir_name = palette.as_ref().and_then(|p| p.dir.file_name().map(OsStr::to_owned));
     let mut palette_wd = palette.as_ref().and_then(|p| watch_palette_dir(fd, p));
@@ -136,12 +172,32 @@ fn run(fd: &OwnedFd, notes_wd: i32, palette: Option<PalettePaths>, shared: &Shar
             Err(e) => return Err(e),
         };
         let name = name.as_deref();
+        let new_folder = flags.contains(inotify::ReadFlags::ISDIR)
+            && flags.intersects(inotify::ReadFlags::CREATE | inotify::ReadFlags::MOVED_TO)
+            && name.is_some_and(|n| !is_hidden(n));
         if flags.contains(inotify::ReadFlags::QUEUE_OVERFLOW) {
             relevant = true;
-        } else if wd == notes_wd {
-            // Notes are `<id>.md`; saving goes through `.<id>.md.tmp`,
-            // which only matters once renamed. `.trash` is the trash.
-            relevant |= name.is_some_and(|n| Path::new(n).extension() == Some(OsStr::new("md")) || n == ".trash");
+        } else if wd == notes_wd || folders.contains_key(&wd) {
+            if flags.contains(inotify::ReadFlags::IGNORED) {
+                // A folder went away: no more events from it.
+                folders.remove(&wd);
+            } else if new_folder && let Some(name) = name {
+                let dir = if wd == notes_wd { notes.to_owned() } else { folders[&wd].clone() };
+                // A folder made or moved in: watch it (and what it holds).
+                let path = dir.join(name);
+                if let Ok(new_wd) = inotify::add_watch(fd, &path, NOTES_EVENTS) {
+                    folders.insert(new_wd, path.clone());
+                }
+                watch_subfolders(fd, &path, &mut folders);
+                relevant = true;
+            }
+            // Notes are `<id>.md` at the top; saving goes through
+            // `.<id>.md.tmp`, which only matters once renamed. `.trash` is
+            // the trash. Images anywhere.
+            let top = wd == notes_wd;
+            relevant |= name.is_some_and(|n| {
+                is_image(n) || (top && (Path::new(n).extension() == Some(OsStr::new("md")) || n == ".trash"))
+            });
         } else if Some(wd) == palette_wd {
             if flags.contains(inotify::ReadFlags::IGNORED) {
                 // The folder went away; its parent says if it comes back.

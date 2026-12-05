@@ -1618,6 +1618,7 @@ dependencies = [
  "egui-wgpu",
  "env_logger",
  "image",
+ "libc",
  "log",
  "pollster",
  "raw-window-handle",
