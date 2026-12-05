@@ -240,7 +240,12 @@ impl<T: Into<Kind> + Clone> EguiSurfaceState<T> {
         self.wl_surface()
             .frame(&app.qh, FrameCallbackData(self.wl_surface().clone()));
         self.wl_surface().commit();
-        app.conn.flush().unwrap();
+        // A full socket buffer goes out on the next flush; a lost connection
+        // is noticed by the reader thread, which ends the app saving. A
+        // panic here would end it without saving.
+        if let Err(e) = app.conn.flush() {
+            log::debug!("flush: {e}");
+        }
     }
 
     /// Request a frame via Frame scheduler

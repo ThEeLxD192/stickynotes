@@ -1169,12 +1169,12 @@ impl RelativePointerHandler for Application {
 // ----------------------------------------------------------------
 
 impl Application {
-    /// Puts text in the clipboard.
     /// The text this app put in the clipboard, while it is still there.
     pub fn clipboard_text(&self) -> Option<&str> {
         self.selection.as_ref().map(|(_, text)| text.as_str())
     }
 
+    /// Puts text in the clipboard.
     pub fn set_clipboard_text(&mut self, text: String) {
         let (Some(manager), Some(device)) = (&self.data_device_manager, &self.data_device) else {
             return;

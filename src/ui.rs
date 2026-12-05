@@ -187,6 +187,9 @@ impl NotesApp {
         let (Some(store), Some(session)) = (&self.store, &mut self.session) else {
             return;
         };
+        if let Some(e) = session.finish_pastes(store) {
+            self.error = Some(e);
+        }
         match session.save(store) {
             Ok(true) => self.saved(),
             Ok(false) => {}
@@ -210,8 +213,29 @@ impl NotesApp {
         self.requests.push(Request::Saved(id));
     }
 
-    fn open(&mut self, id: &str) {
+    /// Saves the open note; false if it still has unsaved edits (the file
+    /// changed elsewhere meanwhile, or the disk refused it): opening another
+    /// note now would throw them away.
+    fn save_to_leave(&mut self) -> bool {
         self.save_now();
+        if self.session.as_ref().is_some_and(Session::is_dirty) {
+            self.error.get_or_insert_with(|| {
+                "Esta nota tiene cambios sin guardar: elige qué versión quedarte antes de abrir otra.".to_owned()
+            });
+            return false;
+        }
+        true
+    }
+
+    fn open(&mut self, id: &str) {
+        if self.current_id().as_deref() == Some(id) {
+            // Open already: kept as it is, with its undo history.
+            self.view = View::Notes;
+            return;
+        }
+        if !self.save_to_leave() {
+            return;
+        }
         let Some(store) = &self.store else { return };
         match Session::open(store, id) {
             Ok(session) => {
@@ -265,7 +289,9 @@ impl NotesApp {
     }
 
     fn create(&mut self) {
-        self.save_now();
+        if !self.save_to_leave() {
+            return;
+        }
         let Some(store) = &self.store else { return };
         match store.create() {
             Ok(id) => {

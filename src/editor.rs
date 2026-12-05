@@ -72,9 +72,15 @@ pub struct Editor {
     pending: Vec<BarAction>,
     /// Replaced from outside (the file changed on disk).
     replaced: bool,
-    /// Pasted images still coming from the program that copied them, with
-    /// their MIME type.
-    pasting: Vec<Receiver<PastedData>>,
+    /// Pasted images still coming from the program that copied them.
+    pasting: Vec<Pasting>,
+}
+
+/// An image pasted with Ctrl+V whose data is still on its way.
+struct Pasting {
+    data: Receiver<PastedData>,
+    /// Where the cursor was at Ctrl+V: a text block and a character.
+    spot: Option<(u64, usize)>,
 }
 
 enum BlockLayout {
@@ -147,6 +153,9 @@ impl Editor {
     /// change can be undone like any other.
     pub fn replace(&mut self, markdown: &str) {
         let index = self.caret.and_then(|c| self.doc.index_of(c.uid).map(|i| (i, c.at)));
+        // The text blocks get new ids: the one being typed in loses its
+        // focus unless it is asked for again.
+        let had_focus = self.focused_text.is_some();
         self.doc.reparse(markdown);
         self.selected_image = None;
         self.dragging_image = None;
@@ -160,6 +169,9 @@ impl Editor {
             };
             Some(Caret { uid, anchor: at, at })
         });
+        if had_focus && let Some(caret) = self.caret {
+            self.focus(caret.uid, caret.at);
+        }
         self.replaced = true;
     }
 
@@ -590,7 +602,12 @@ impl Editor {
                         let _ = tx.send(clipboard::read(&mime).map(|bytes| (mime, bytes)));
                         ctx.request_repaint();
                     });
-                    self.pasting.push(rx);
+                    let (index, at) = self.insertion_point();
+                    let spot = match &self.doc.blocks[index] {
+                        Block::Text { uid, .. } => Some((*uid, at)),
+                        Block::Image { .. } => None,
+                    };
+                    self.pasting.push(Pasting { data: rx, spot });
                 }
                 ImagePaste::Files(files) => {
                     for file in files {
@@ -603,40 +620,70 @@ impl Editor {
         if let Err(e) = result {
             out.error = Some(format!("No se pudo pegar la imagen: {e}"));
         }
-        self.insert_pasted(images, out);
+        self.insert_pasted(images, None, out);
     }
 
     /// Inserts the pasted images whose data arrived.
     fn finish_pastes(&mut self, store: &Store, out: &mut EditorOutput) {
         let mut arrived = Vec::new();
-        self.pasting.retain(|rx| match rx.try_recv() {
+        self.pasting.retain(|pasting| match pasting.data.try_recv() {
             Ok(result) => {
-                arrived.push(result);
+                arrived.push((result, pasting.spot));
                 false
             }
             Err(TryRecvError::Empty) => true,
-            Err(TryRecvError::Disconnected) => false,
-        });
-        let mut images = Vec::new();
-        for result in arrived {
-            let saved = result.and_then(|(mime, bytes)| {
-                let stem = chrono::Local::now().format("pegado-%Y%m%d-%H%M%S").to_string();
-                store.add_attachment(&self.note_id, &stem, clipboard::extension_for(&mime), &bytes)
-            });
-            match saved {
-                Ok(path) => images.push((String::new(), path)),
-                Err(e) => out.error = Some(format!("No se pudo pegar la imagen: {e}")),
+            Err(TryRecvError::Disconnected) => {
+                arrived.push((Err(std::io::Error::other("se cortó la lectura del portapapeles")), pasting.spot));
+                false
             }
+        });
+        for (result, spot) in arrived {
+            self.save_pasted(store, result, spot, out);
         }
-        self.insert_pasted(images, out);
     }
 
-    /// Puts pasted images at the cursor.
-    fn insert_pasted(&mut self, images: Vec<(String, String)>, out: &mut EditorOutput) {
+    /// Waits (up to `limit` in all) for the pasted images still coming, and
+    /// inserts them: before the note is saved for the last time.
+    pub fn wait_for_pastes(&mut self, store: &Store, limit: std::time::Duration) -> EditorOutput {
+        let mut out = EditorOutput::default();
+        let deadline = std::time::Instant::now() + limit;
+        for pasting in std::mem::take(&mut self.pasting) {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            let result = pasting
+                .data
+                .recv_timeout(left)
+                .unwrap_or_else(|_| Err(std::io::Error::other("la imagen no llegó a tiempo")));
+            self.save_pasted(store, result, pasting.spot, &mut out);
+        }
+        out
+    }
+
+    /// Saves a pasted image's data and puts it where Ctrl+V was pressed.
+    fn save_pasted(&mut self, store: &Store, result: PastedData, spot: Option<(u64, usize)>, out: &mut EditorOutput) {
+        let saved = result.and_then(|(mime, bytes)| {
+            let stem = chrono::Local::now().format("pegado-%Y%m%d-%H%M%S").to_string();
+            store.add_attachment(&self.note_id, &stem, clipboard::extension_for(&mime), &bytes)
+        });
+        match saved {
+            Ok(path) => self.insert_pasted(vec![(String::new(), path)], spot, out),
+            Err(e) => out.error = Some(format!("No se pudo pegar la imagen: {e}")),
+        }
+    }
+
+    /// Puts pasted images at `spot` (a text block and a character), if that
+    /// block is still there, else at the cursor.
+    fn insert_pasted(&mut self, images: Vec<(String, String)>, spot: Option<(u64, usize)>, out: &mut EditorOutput) {
         if images.is_empty() {
             return;
         }
-        let (index, at) = self.insertion_point();
+        let in_place = spot.and_then(|(uid, at)| {
+            let index = self.doc.index_of(uid)?;
+            match &self.doc.blocks[index] {
+                Block::Text { text, .. } => Some((index, at.min(text.chars().count()))),
+                Block::Image { .. } => None,
+            }
+        });
+        let (index, at) = in_place.unwrap_or_else(|| self.insertion_point());
         let after = self.doc.insert_images(index, at, images);
         self.focus(after, 0);
         out.changed = true;
@@ -1270,6 +1317,40 @@ mod tests {
         let out = h.key_with(Modifiers::COMMAND, Key::Z);
         assert!(out.changed, "going back is an edit, saved over the file");
         assert_eq!(h.markdown(), "mío");
+    }
+
+    #[test]
+    fn typing_goes_on_after_a_reload_from_disk() {
+        let mut h = Harness::new("reload-typing", "hola");
+        h.editor.replace("hola de otro lado");
+        h.frame(vec![]);
+        h.frame(vec![Event::Text("!".into())]);
+        assert_eq!(h.markdown(), "hola! de otro lado", "the cursor stays where it was");
+    }
+
+    #[test]
+    fn a_slow_pasted_image_lands_where_ctrl_v_was_and_is_kept_on_closing() {
+        let mut h = Harness::new("slow-paste", "uno\n![](x.png)\ndos");
+        let first = h.editor.doc.blocks[0].uid();
+        let (tx, rx) = std::sync::mpsc::channel();
+        // Ctrl+V right after "u"; the data is still on its way...
+        h.editor.pasting.push(Pasting { data: rx, spot: Some((first, 1)) });
+        // ...when the user moves on to the last block.
+        h.editor.focus(h.editor.doc.blocks[2].uid(), 3);
+        h.frame(vec![]);
+        tx.send(Ok(("image/png".to_owned(), b"png".to_vec()))).unwrap();
+        let out = h.editor.wait_for_pastes(&h.store, std::time::Duration::from_secs(1));
+        assert!(out.changed && out.error.is_none());
+        let markdown = h.markdown();
+        assert!(markdown.starts_with("u\n![](attachments/nota/pegado-"), "{markdown}");
+        assert!(markdown.ends_with(".png)\nno\n![](x.png)\ndos"), "{markdown}");
+
+        // A read that never sends: reported, not silently dropped.
+        let (tx, rx) = std::sync::mpsc::channel::<PastedData>();
+        h.editor.pasting.push(Pasting { data: rx, spot: None });
+        drop(tx);
+        let out = h.frame(vec![]);
+        assert!(out.error.is_some());
     }
 
     #[test]

@@ -212,18 +212,19 @@ fn wrap_lines(chars: &mut Vec<char>, s: usize, e: usize, c: char, k: usize, kind
     if touched.len() <= 1 {
         return wrap(chars, s, e);
     }
-    let mut added = 0;
+    // Characters added (or, taking a style off, removed) in all.
+    let mut added: isize = 0;
     // From the last line up, so earlier positions stay valid.
     for &(ls, le) in touched.iter().rev() {
         let from = s.max(ls).max(ls + line_prefix(&chars[ls..le]));
         let to = e.min(le);
         if chars[from.min(to)..to].iter().any(|c| !c.is_whitespace()) {
-            let before = chars.len();
+            let before = chars.len() as isize;
             wrap(chars, from, to);
-            added += chars.len() - before;
+            added += chars.len() as isize - before;
         }
     }
-    (s, e + added)
+    (s, e.saturating_add_signed(added).min(chars.len()))
 }
 
 /// Toggles a style (`c` repeated `k` times) on `s..e`, or on the word at
@@ -1105,6 +1106,8 @@ mod tests {
     fn inline_formats_go_line_by_line() {
         assert_eq!(run("[- uno\n- dos]", Format::Bold), "[- **uno**\n- **dos**]");
         assert_eq!(run("[uno\n\ndos]", Format::Strike), "[~~uno~~\n\n~~dos~~]");
+        // Off again, on every line: the selection shrinks with the text.
+        assert_eq!(run("[- **uno**\n- **dos**]", Format::Bold), "[- uno\n- dos]");
     }
 
     #[test]
@@ -1142,3 +1145,4 @@ mod tests {
         assert_eq!(run("[https://x.y]", Format::Link), "[|](https://x.y)");
     }
 }
+

@@ -137,7 +137,8 @@ impl WaylandToEguiInput {
     }
 
     pub fn handle_keyboard_event(&mut self, event: &KeyEvent, pressed: bool, is_repeat: bool) {
-        if pressed && !is_repeat && self.modifiers.ctrl {
+        // Not with Shift: Ctrl+Shift+X is strikethrough, not cut.
+        if pressed && !is_repeat && self.modifiers.ctrl && !self.modifiers.shift {
             // Lowercased: with Caps Lock on, Ctrl+C gives `C`.
             match lowercase(event.keysym) {
                 Keysym::c => self.events.push(Event::Copy),

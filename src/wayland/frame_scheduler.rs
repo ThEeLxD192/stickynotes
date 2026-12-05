@@ -55,9 +55,9 @@ impl FrameScheduler {
                         Ok(FrameSchedulerSignal::Exit) => {
                             break;
                         }
-                        Ok(FrameSchedulerSignal::ScheduleFrameAt(new_deadline)) => {
-                            current_deadline_thrd.lock().unwrap().replace(new_deadline);
-                        }
+                        // The sender stored the new (earlier) deadline: wait
+                        // for it instead.
+                        Ok(FrameSchedulerSignal::ScheduleFrameAt(_)) => {}
                         Err(RecvTimeoutError::Timeout) => {
                             current_deadline_thrd.lock().unwrap().take();
                             emit_frame();
@@ -107,15 +107,18 @@ impl FrameScheduler {
         // let min_delay = std::time::Duration::from_nanos(3_333_333); // ~300 FPS
         let delay = delay.max(min_delay);
         let new_deadline = Instant::now() + delay;
-        if let Some(current_deadline) = *current_deadline.lock().unwrap() {
-            if new_deadline >= current_deadline {
+        {
+            // Checked and stored at once: two requests side by side (a frame
+            // now, and one in 800 ms for autosave) must leave the earlier
+            // one, not whichever the thread happened to read last.
+            let mut current = current_deadline.lock().unwrap();
+            if current.is_some_and(|current| new_deadline >= current) {
                 return;
             }
+            *current = Some(new_deadline);
         }
-
-        sender
-            .send(FrameSchedulerSignal::ScheduleFrameAt(new_deadline))
-            .unwrap();
+        // Wakes the thread to wait for the new deadline.
+        let _ = sender.send(FrameSchedulerSignal::ScheduleFrameAt(new_deadline));
     }
 
     /// Schedule a frame update at the specified duration from now.

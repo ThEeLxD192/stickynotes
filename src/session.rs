@@ -17,6 +17,9 @@ use std::time::Instant;
 /// Time without typing before the note is written to disk.
 pub const AUTOSAVE_AFTER: Duration = Duration::from_millis(800);
 
+/// Longest wait, on closing, for images still being pasted.
+const PASTE_WAIT: Duration = Duration::from_secs(3);
+
 /// The file changed under unsaved edits.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Conflict {
@@ -73,6 +76,16 @@ impl Session {
     /// The editor changed the note.
     pub fn changed(&mut self) {
         self.dirty_since = Some(Instant::now());
+    }
+
+    /// Puts in the images still being pasted (waiting a little for them),
+    /// so a save right before closing doesn't leave them out.
+    pub fn finish_pastes(&mut self, store: &Store) -> Option<String> {
+        let out = self.editor.wait_for_pastes(store, PASTE_WAIT);
+        if out.changed {
+            self.changed();
+        }
+        out.error
     }
 
     /// Writes the note if it has unsaved changes and the file wasn't changed

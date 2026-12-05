@@ -248,6 +248,9 @@ impl DesktopNote {
 
     pub fn save_now(&mut self) {
         let (Some(store), Some(session)) = (&self.store, &mut self.session) else { return };
+        if let Some(e) = session.finish_pastes(store) {
+            self.error = Some(e);
+        }
         match session.save(store) {
             Ok(true) => self.requests.push(Request::Saved(self.id.clone())),
             Ok(false) => {}
@@ -269,6 +272,10 @@ impl DesktopNote {
     }
 
     fn sync_with_disk(&mut self, ctx: &egui::Context, disk_changed: bool) {
+        if self.missing && disk_changed {
+            // Back (restored, or synced again): shown again.
+            self.note_saved_elsewhere();
+        }
         let (Some(store), Some(session)) = (&self.store, &mut self.session) else { return };
         match session.autosave(store, ctx) {
             Ok(true) => self.requests.push(Request::Saved(self.id.clone())),
@@ -354,7 +361,12 @@ impl DesktopNote {
                 buttons.push(close.rect);
                 if close.clicked() {
                     self.save_now();
-                    self.requests.push(Request::UnpinFromDesktop(self.id.clone()));
+                    if self.session.as_ref().is_some_and(Session::is_dirty) {
+                        // Closed now, its unsaved edits would be lost.
+                        self.error = Some("Tiene cambios sin guardar: elige qué versión quedarte antes de quitarla.".to_owned());
+                    } else {
+                        self.requests.push(Request::UnpinFromDesktop(self.id.clone()));
+                    }
                 }
                 let open = icons::button(ui, Icon::Open, "Abrir en el panel", true);
                 buttons.push(open.rect);

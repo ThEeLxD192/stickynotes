@@ -688,7 +688,11 @@ fn main() {
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => None,
             }
         };
-        let Some(event) = event else { break };
+        let Some(event) = event else {
+            // The Wayland reader thread ended: the connection is gone.
+            disconnected = true;
+            break;
+        };
         if shell.app.is_disconnected() {
             // Hyprland quit or crashed: save and leave, so the next start
             // isn't handed to an instance that can't show anything.
@@ -702,6 +706,8 @@ fn main() {
     }
 
     shell.save_all();
+    // Other instances may start now: they get no answer from this one.
+    drop(server);
     // Text copied here would leave with the app: wl-copy keeps it. Not
     // when the compositor is gone (there is no clipboard then).
     if !disconnected
@@ -710,7 +716,6 @@ fn main() {
     {
         log::warn!("no se pudo dejar el texto copiado a wl-copy: {e}");
     }
-    drop(server);
     // The Wayland reader thread is blocked in a read; leave without joining it.
     std::process::exit(if disconnected { 1 } else { 0 });
 }
