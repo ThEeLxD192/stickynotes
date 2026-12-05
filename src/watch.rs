@@ -282,3 +282,76 @@ impl Drop for DiskWatch {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The watch thread on `notes`, as the app runs it; the generation
+    /// counts what it found relevant.
+    fn watching(notes: &Path) -> Arc<Shared> {
+        let shared = Arc::new(Shared {
+            generation: AtomicU64::new(0),
+            failed: AtomicBool::new(false),
+            views: Mutex::new(Vec::new()),
+            next_id: AtomicU64::new(0),
+        });
+        let fd = inotify::init(inotify::CreateFlags::CLOEXEC).unwrap();
+        let notes_wd = inotify::add_watch(&fd, notes, NOTES_EVENTS).unwrap();
+        let (thread_shared, notes) = (shared.clone(), notes.to_owned());
+        // Runs until the test process ends.
+        std::thread::spawn(move || run(&fd, notes_wd, &notes, None, &thread_shared));
+        // Its subfolders are watched before anything else happens.
+        std::thread::sleep(Duration::from_millis(100));
+        shared
+    }
+
+    /// Whether the generation moves past `from` within a short while.
+    fn bumps(shared: &Shared, from: u64) -> bool {
+        let until = Instant::now() + Duration::from_millis(400);
+        while Instant::now() < until {
+            if shared.generation.load(Ordering::Acquire) > from {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        false
+    }
+
+    /// Waits for the events of what was just done, and returns the count.
+    fn settle(shared: &Shared) -> u64 {
+        std::thread::sleep(Duration::from_millis(200));
+        shared.generation.load(Ordering::Acquire)
+    }
+
+    #[test]
+    fn folders_moved_in_out_and_around_are_followed() {
+        let root = std::env::temp_dir().join(format!("stickynotes-watch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (notes, outside) = (root.join("notes"), root.join("outside"));
+        std::fs::create_dir_all(notes.join("attachments/a/sub")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let shared = watching(&notes);
+
+        // Moved within: what is made in it afterwards, deep down, counts.
+        std::fs::rename(notes.join("attachments/a"), notes.join("attachments/b")).unwrap();
+        let seen = settle(&shared);
+        std::fs::create_dir(notes.join("attachments/b/sub/nueva")).unwrap();
+        let seen_dir = settle(&shared);
+        std::fs::write(notes.join("attachments/b/sub/nueva/foto.png"), "x").unwrap();
+        assert!(bumps(&shared, seen.max(seen_dir)), "an image in a folder made in a moved one");
+
+        // Moved out: what happens there no longer wakes the views.
+        std::fs::rename(notes.join("attachments/b"), outside.join("b")).unwrap();
+        let seen = settle(&shared);
+        std::fs::write(outside.join("b/sub/otra.png"), "x").unwrap();
+        assert!(!bumps(&shared, seen), "an image outside the notes folder");
+
+        // And back in: watched again.
+        std::fs::rename(outside.join("b"), notes.join("attachments/c")).unwrap();
+        let seen = settle(&shared);
+        std::fs::write(notes.join("attachments/c/sub/tercera.png"), "x").unwrap();
+        assert!(bumps(&shared, seen), "an image in a folder moved back in");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
