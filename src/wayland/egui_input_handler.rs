@@ -138,7 +138,8 @@ impl WaylandToEguiInput {
 
     pub fn handle_keyboard_event(&mut self, event: &KeyEvent, pressed: bool, is_repeat: bool) {
         if pressed && !is_repeat && self.modifiers.ctrl {
-            match event.keysym {
+            // Lowercased: with Caps Lock on, Ctrl+C gives `C`.
+            match lowercase(event.keysym) {
                 Keysym::c => self.events.push(Event::Copy),
                 Keysym::x => self.events.push(Event::Cut),
                 Keysym::v => self.paste_requested = true,
@@ -368,30 +369,37 @@ fn wayland_button_to_egui(button: u32) -> Option<PointerButton> {
     }
 }
 
-fn keysym_to_egui_key(keysym: Keysym) -> Option<Key> {
-    // With Shift held the keysym is the uppercase letter (Ctrl+Shift+Z gives
-    // `Z`); egui keys are case-less, so map it to the lowercase keysym.
-    let keysym = match keysym.raw() {
+/// With Shift held or Caps Lock on the keysym is the uppercase letter
+/// (Ctrl+Shift+Z gives `Z`); keys and shortcuts are case-less.
+fn lowercase(keysym: Keysym) -> Keysym {
+    match keysym.raw() {
         upper @ 0x41..=0x5a => Keysym::from(upper + 0x20),
         _ => keysym,
-    };
+    }
+}
+
+fn keysym_to_egui_key(keysym: Keysym) -> Option<Key> {
+    let keysym = lowercase(keysym);
     Some(match keysym {
         Keysym::ISO_Left_Tab => Key::Tab,
         // Commands:
-        Keysym::downarrow | Keysym::Down => Key::ArrowDown,
-        Keysym::leftarrow | Keysym::Left => Key::ArrowLeft,
-        Keysym::rightarrow | Keysym::Right => Key::ArrowRight,
-        Keysym::uparrow | Keysym::Up => Key::ArrowUp,
+        // The keypad's keys too (with Num Lock off they are arrows, Home...;
+        // its Enter always is Enter): their text is a control character or
+        // none, so without a key they would do nothing.
+        Keysym::downarrow | Keysym::Down | Keysym::KP_Down => Key::ArrowDown,
+        Keysym::leftarrow | Keysym::Left | Keysym::KP_Left => Key::ArrowLeft,
+        Keysym::rightarrow | Keysym::Right | Keysym::KP_Right => Key::ArrowRight,
+        Keysym::uparrow | Keysym::Up | Keysym::KP_Up => Key::ArrowUp,
         Keysym::Escape => Key::Escape,
-        Keysym::Tab => Key::Tab,
+        Keysym::Tab | Keysym::KP_Tab => Key::Tab,
         Keysym::BackSpace => Key::Backspace,
-        Keysym::Return => Key::Enter,
-        Keysym::Insert => Key::Insert,
-        Keysym::Delete => Key::Delete,
-        Keysym::Home => Key::Home,
-        Keysym::End => Key::End,
-        Keysym::Prior => Key::PageUp,
-        Keysym::Next => Key::PageDown,
+        Keysym::Return | Keysym::KP_Enter => Key::Enter,
+        Keysym::Insert | Keysym::KP_Insert => Key::Insert,
+        Keysym::Delete | Keysym::KP_Delete => Key::Delete,
+        Keysym::Home | Keysym::KP_Home => Key::Home,
+        Keysym::End | Keysym::KP_End => Key::End,
+        Keysym::Prior | Keysym::KP_Prior => Key::PageUp,
+        Keysym::Next | Keysym::KP_Next => Key::PageDown,
         // Punctuation:
         Keysym::space => Key::Space,
         Keysym::colon => Key::Colon,

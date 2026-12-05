@@ -328,6 +328,18 @@ impl EguiWgpuRenderer {
         let surface_texture = match self.acquire_surface_texture() {
             Some(texture) => texture,
             None => {
+                // Nothing to draw on this time, but the texture changes
+                // still go to the GPU: egui sends each one only once, and a
+                // lost one leaves blank glyphs or images for good.
+                for (id, image_deltas) in &egui_fulloutput.textures_delta.set {
+                    for image_delta in image_deltas {
+                        self.egui_renderer
+                            .update_texture(&self.gpu.device, &self.gpu.queue, *id, image_delta);
+                    }
+                }
+                for id in &egui_fulloutput.textures_delta.free {
+                    self.egui_renderer.free_texture(id);
+                }
                 egui_fulloutput.textures_delta.clear();
                 return;
             }

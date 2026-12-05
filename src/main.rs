@@ -702,6 +702,14 @@ fn main() {
     }
 
     shell.save_all();
+    // Text copied here would leave with the app: wl-copy keeps it. Not
+    // when the compositor is gone (there is no clipboard then).
+    if !disconnected
+        && let Some(text) = shell.app.clipboard_text()
+        && let Err(e) = clipboard::hand_over_text(text)
+    {
+        log::warn!("no se pudo dejar el texto copiado a wl-copy: {e}");
+    }
     drop(server);
     // The Wayland reader thread is blocked in a read; leave without joining it.
     std::process::exit(if disconnected { 1 } else { 0 });

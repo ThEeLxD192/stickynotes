@@ -27,6 +27,11 @@ use egui::text::CCursorRange;
 use egui::widgets::text_edit::TextEditState;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::mpsc::Receiver;
+use std::sync::mpsc::TryRecvError;
+
+/// An image's data from the clipboard, with its MIME type.
+type PastedData = std::io::Result<(String, Vec<u8>)>;
 
 /// Tallest an image is shown in a note, in points.
 const MAX_IMAGE_HEIGHT: f32 = 520.0;
@@ -67,6 +72,9 @@ pub struct Editor {
     pending: Vec<BarAction>,
     /// Replaced from outside (the file changed on disk).
     replaced: bool,
+    /// Pasted images still coming from the program that copied them, with
+    /// their MIME type.
+    pasting: Vec<Receiver<PastedData>>,
 }
 
 enum BlockLayout {
@@ -102,6 +110,7 @@ impl Editor {
             caret: None,
             pending: Vec::new(),
             replaced: false,
+            pasting: Vec::new(),
         }
     }
 
@@ -558,6 +567,7 @@ impl Editor {
     /// Ctrl+V with an image (or image files) in the clipboard inserts it at
     /// the cursor instead of pasting text.
     fn handle_paste(&mut self, ctx: &egui::Context, store: &Store, out: &mut EditorOutput) {
+        self.finish_pastes(store, out);
         let pasted = ctx.input(|i| i.events.iter().any(|e| matches!(e, Event::Paste(_))));
         if !pasted {
             return;
@@ -571,10 +581,16 @@ impl Editor {
         let result: std::io::Result<()> = (|| {
             match paste {
                 ImagePaste::Data(mime) => {
-                    let bytes = clipboard::read(&mime)?;
-                    let stem = chrono::Local::now().format("pegado-%Y%m%d-%H%M%S").to_string();
-                    let ext = clipboard::extension_for(&mime);
-                    images.push((String::new(), store.add_attachment(&self.note_id, &stem, ext, &bytes)?));
+                    // The program that copied it sends the data, which may
+                    // take a while (a big photo from a browser): read it off
+                    // this thread, and insert it when it is here.
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    let ctx = ctx.clone();
+                    std::thread::spawn(move || {
+                        let _ = tx.send(clipboard::read(&mime).map(|bytes| (mime, bytes)));
+                        ctx.request_repaint();
+                    });
+                    self.pasting.push(rx);
                 }
                 ImagePaste::Files(files) => {
                     for file in files {
@@ -587,10 +603,39 @@ impl Editor {
         if let Err(e) = result {
             out.error = Some(format!("No se pudo pegar la imagen: {e}"));
         }
+        self.insert_pasted(images, out);
+    }
+
+    /// Inserts the pasted images whose data arrived.
+    fn finish_pastes(&mut self, store: &Store, out: &mut EditorOutput) {
+        let mut arrived = Vec::new();
+        self.pasting.retain(|rx| match rx.try_recv() {
+            Ok(result) => {
+                arrived.push(result);
+                false
+            }
+            Err(TryRecvError::Empty) => true,
+            Err(TryRecvError::Disconnected) => false,
+        });
+        let mut images = Vec::new();
+        for result in arrived {
+            let saved = result.and_then(|(mime, bytes)| {
+                let stem = chrono::Local::now().format("pegado-%Y%m%d-%H%M%S").to_string();
+                store.add_attachment(&self.note_id, &stem, clipboard::extension_for(&mime), &bytes)
+            });
+            match saved {
+                Ok(path) => images.push((String::new(), path)),
+                Err(e) => out.error = Some(format!("No se pudo pegar la imagen: {e}")),
+            }
+        }
+        self.insert_pasted(images, out);
+    }
+
+    /// Puts pasted images at the cursor.
+    fn insert_pasted(&mut self, images: Vec<(String, String)>, out: &mut EditorOutput) {
         if images.is_empty() {
             return;
         }
-
         let (index, at) = self.insertion_point();
         let after = self.doc.insert_images(index, at, images);
         self.focus(after, 0);

@@ -134,6 +134,23 @@ pub fn copy_image(path: &Path) -> io::Result<()> {
     )
 }
 
+/// Hands text this app copied to `wl-copy`, which keeps serving it after
+/// the app quits: on Wayland the clipboard is served by whoever copied, and
+/// it would be gone with us.
+pub fn hand_over_text(text: &str) -> io::Result<()> {
+    use std::io::Write;
+    let mut child = Command::new("wl-copy")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    child.stdin.take().expect("piped stdin").write_all(text.as_bytes())?;
+    // wl-copy reads its input, then goes to the background and exits here:
+    // once it has, the clipboard is in its hands.
+    child.wait()?;
+    Ok(())
+}
+
 /// Starts a helper and reaps it when it exits, so it never lingers as a
 /// zombie.
 fn spawn_reaped(cmd: &mut Command) -> io::Result<()> {
