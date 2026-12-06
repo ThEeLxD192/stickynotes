@@ -206,9 +206,11 @@ de wallpaper.
 
 ## Código
 
-- `src/wayland/`: backend Wayland (smithay-client-toolkit + wgpu), adaptado de
-  [wayapp](https://github.com/Ciantic/wayapp) 0.4.1, MIT
-  (`third_party/wayapp-LICENSE.txt`).
+- Backend Wayland (smithay-client-toolkit + wgpu): la biblioteca
+  `~/Repositories/egui-wayland`, compartida con `launcher`, adaptada de
+  [wayapp](https://github.com/Ciantic/wayapp) 0.4.1, MIT (su licencia está en
+  esa biblioteca, `third_party/wayapp-LICENSE.txt`). Un arreglo ahí llega a
+  las dos apps al recompilar.
 - `src/store.rs`: notas, imágenes y papelera en disco.
 - `src/session.rs`: una nota abierta y su archivo: guardar sin pisar cambios
   hechos fuera, recargar, conflictos.
@@ -232,4 +234,4 @@ de wallpaper.
 - `src/ui.rs`: el panel.
 - `src/desktop.rs`: las notas del escritorio.
 - `src/main.rs`: el bucle principal, dueño de todas las superficies.
-- `src/snapshot.rs`: `--snapshot`, el panel dibujado fuera de pantalla.
+- `--snapshot`: el panel dibujado fuera de pantalla (`egui_wayland::snapshot`).

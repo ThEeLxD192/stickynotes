@@ -8,16 +8,11 @@ license = "MIT"
 [dependencies]
 # UI
 egui = { version = "0.38", features = ["default_fonts"] }
-egui-wgpu = "0.38"
 
-# Wayland backend (src/wayland, adapted from wayapp)
+# Wayland backend, shared with launcher: ~/Repositories/egui-wayland
+egui-wayland = { path = "../egui-wayland" }
 smithay-client-toolkit = "0.21.1"
-wayland-backend = { version = "0.3.17", features = ["client_system"] }
 wayland-client = "0.31.15"
-wayland-protocols = "0.32.13"
-wayland-protocols-wlr = "0.3.12"
-raw-window-handle = "0.6.2"
-pollster = "0.4"
 rustix = { version = "1", features = ["event", "fs"] }
 libc = "0.2"
 

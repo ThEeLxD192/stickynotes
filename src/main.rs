@@ -13,12 +13,10 @@ mod markdown;
 mod panel;
 mod request;
 mod session;
-mod snapshot;
 mod store;
 mod theme;
 mod ui;
 mod watch;
-mod wayland;
 
 use desktop::DesktopNote;
 use desktop::DesktopState;
@@ -32,6 +30,9 @@ use smithay_client_toolkit::shell::wlr_layer::Layer;
 use smithay_client_toolkit::shell::wlr_layer::LayerSurface;
 use smithay_client_toolkit::seat::pointer::PointerEventKind;
 use ui::NotesApp;
+// The shared backend keeps its old module name here.
+use egui_wayland as wayland;
+use egui_wayland::snapshot;
 use wayland::Application;
 use wayland::DispatchToken;
 use wayland::EguiSurfaceState;

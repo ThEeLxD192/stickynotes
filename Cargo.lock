@@ -383,6 +383,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "egui-wayland"
+version = "0.1.0"
+dependencies = [
+ "egui",
+ "egui-wgpu",
+ "image",
+ "log",
+ "pollster",
+ "raw-window-handle",
+ "rustix",
+ "smithay-client-toolkit",
+ "wayland-backend",
+ "wayland-client",
+ "wayland-protocols",
+]
+
+[[package]]
 name = "egui-wgpu"
 version = "0.38.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1615,21 +1632,16 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "egui",
- "egui-wgpu",
+ "egui-wayland",
  "env_logger",
  "image",
  "libc",
  "log",
- "pollster",
- "raw-window-handle",
  "rustix",
  "serde",
  "serde_json",
  "smithay-client-toolkit",
- "wayland-backend",
  "wayland-client",
- "wayland-protocols",
- "wayland-protocols-wlr",
 ]
 
 [[package]]
