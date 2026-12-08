@@ -34,13 +34,13 @@ pub enum Format {
 
 /// Text colors offered, readable on the dark theme.
 pub const TEXT_COLORS: [(&str, &str); 7] = [
-    ("Rojo", "#f38ba8"),
-    ("Naranja", "#fab387"),
-    ("Amarillo", "#f9e2af"),
-    ("Verde", "#a6e3a1"),
-    ("Azul", "#89b4fa"),
-    ("Morado", "#cba6f7"),
-    ("Gris", "#9399b2"),
+    ("Red", "#f38ba8"),
+    ("Orange", "#fab387"),
+    ("Yellow", "#f9e2af"),
+    ("Green", "#a6e3a1"),
+    ("Blue", "#89b4fa"),
+    ("Purple", "#cba6f7"),
+    ("Gray", "#9399b2"),
 ];
 
 /// A text block after formatting, and the selection in it (in characters).
@@ -665,7 +665,7 @@ pub fn bar(ui: &mut egui::Ui, colors: &Colors, compact: bool, can_undo: bool, ca
     }
     let rest: Vec<Item> = items[shown..].iter().copied().filter(|i| *i != Item::Separator).collect();
     if !rest.is_empty() {
-        crate::icons::menu(ui, crate::icons::Icon::More, "Más formato", |ui| {
+        crate::icons::menu(ui, crate::icons::Icon::More, "More formatting", |ui| {
             ui.set_min_width(190.0);
             for item in rest {
                 if let Some(a) = menu_item(ui, colors, item, can_undo, can_redo) {
@@ -685,22 +685,22 @@ fn bar_item(ui: &mut egui::Ui, colors: &Colors, item: Item, can_undo: bool, can_
     let text = colors.text;
     let mut set = None;
     let clicked = match item {
-        Item::Undo => return icons::button(ui, Icon::Undo, "Deshacer (Ctrl+Z)", can_undo).clicked().then_some(BarAction::Undo),
-        Item::Redo => return icons::button(ui, Icon::Redo, "Rehacer (Ctrl+Shift+Z)", can_redo).clicked().then_some(BarAction::Redo),
+        Item::Undo => return icons::button(ui, Icon::Undo, "Undo (Ctrl+Z)", can_undo).clicked().then_some(BarAction::Undo),
+        Item::Redo => return icons::button(ui, Icon::Redo, "Redo (Ctrl+Shift+Z)", can_redo).clicked().then_some(BarAction::Redo),
         Item::Separator => {
             separator(ui, colors);
             false
         }
-        Item::Bold => tool(ui, RichText::new("B").strong().color(text), "Negrita (Ctrl+B)", true),
-        Item::Italic => tool(ui, RichText::new("I").italics().color(text), "Cursiva (Ctrl+I)", true),
-        Item::Strike => tool(ui, RichText::new("S").strikethrough().color(text), "Tachado (Ctrl+Shift+X)", true),
+        Item::Bold => tool(ui, RichText::new("B").strong().color(text), "Bold (Ctrl+B)", true),
+        Item::Italic => tool(ui, RichText::new("I").italics().color(text), "Italic (Ctrl+I)", true),
+        Item::Strike => tool(ui, RichText::new("S").strikethrough().color(text), "Strikethrough (Ctrl+Shift+X)", true),
         Item::Highlight => {
             let marker = RichText::new("H").color(text).background_color(colors.accent.gamma_multiply(0.35));
-            tool(ui, marker, "Resaltar (Ctrl+Shift+H)", true)
+            tool(ui, marker, "Highlight (Ctrl+Shift+H)", true)
         }
         Item::Color => {
             // An "A" over a strip of the colors.
-            let menu = icons::text_menu(ui, RichText::new("A").color(text), "Color del texto", |ui| {
+            let menu = icons::text_menu(ui, RichText::new("A").color(text), "Text color", |ui| {
                 ui.set_min_width(150.0);
                 for (name, hex) in TEXT_COLORS {
                     if swatch_row(ui, parse_hex(hex).unwrap_or(text), name) {
@@ -709,7 +709,7 @@ fn bar_item(ui: &mut egui::Ui, colors: &Colors, item: Item, can_undo: bool, can_
                     }
                 }
                 ui.separator();
-                if ui.button("Sin color").clicked() {
+                if ui.button("No color").clicked() {
                     set = Some(Format::Color(None));
                     ui.close();
                 }
@@ -723,9 +723,9 @@ fn bar_item(ui: &mut egui::Ui, colors: &Colors, item: Item, can_undo: bool, can_
             }
             false
         }
-        Item::Code => tool(ui, RichText::new("</>").monospace().color(text), "Código (Ctrl+E)", true),
+        Item::Code => tool(ui, RichText::new("</>").monospace().color(text), "Code (Ctrl+E)", true),
         Item::Headings => {
-            icons::text_menu(ui, RichText::new("T").strong().color(text), "Títulos", |ui| {
+            icons::text_menu(ui, RichText::new("T").strong().color(text), "Headings", |ui| {
                 ui.set_min_width(170.0);
                 for (level, name, shortcut) in HEADINGS {
                     let size = match level {
@@ -744,11 +744,11 @@ fn bar_item(ui: &mut egui::Ui, colors: &Colors, item: Item, can_undo: bool, can_
             });
             false
         }
-        Item::Bullet => icons::button(ui, Icon::List, "Lista (Ctrl+Shift+L)", true).clicked(),
-        Item::Numbered => tool(ui, RichText::new("1.").color(text), "Lista numerada (Ctrl+Shift+O)", true),
-        Item::Task => icons::button(ui, Icon::Task, "Tarea (Ctrl+Shift+T)\nCtrl+Enter la marca hecha", true).clicked(),
-        Item::Quote => icons::button(ui, Icon::Quote, "Cita (Ctrl+Shift+Q)", true).clicked(),
-        Item::Link => icons::button(ui, Icon::Link, "Enlace (Ctrl+K)", true).clicked(),
+        Item::Bullet => icons::button(ui, Icon::List, "List (Ctrl+Shift+L)", true).clicked(),
+        Item::Numbered => tool(ui, RichText::new("1.").color(text), "Numbered list (Ctrl+Shift+O)", true),
+        Item::Task => icons::button(ui, Icon::Task, "Task (Ctrl+Shift+T)\nCtrl+Enter marks it done", true).clicked(),
+        Item::Quote => icons::button(ui, Icon::Quote, "Quote (Ctrl+Shift+Q)", true).clicked(),
+        Item::Link => icons::button(ui, Icon::Link, "Link (Ctrl+K)", true).clicked(),
     };
     if clicked {
         set = plain_format(item);
@@ -757,7 +757,7 @@ fn bar_item(ui: &mut egui::Ui, colors: &Colors, item: Item, can_undo: bool, can_
 }
 
 const HEADINGS: [(u8, &str, &str); 4] =
-    [(1, "Título 1", "Ctrl+1"), (2, "Título 2", "Ctrl+2"), (3, "Título 3", "Ctrl+3"), (0, "Texto normal", "Ctrl+0")];
+    [(1, "Heading 1", "Ctrl+1"), (2, "Heading 2", "Ctrl+2"), (3, "Heading 3", "Ctrl+3"), (0, "Normal text", "Ctrl+0")];
 
 /// The format of a button that applies one directly.
 fn plain_format(item: Item) -> Option<Format> {
@@ -783,12 +783,12 @@ fn menu_item(ui: &mut egui::Ui, colors: &Colors, item: Item, can_undo: bool, can
         ui.add_enabled(enabled, egui::Button::new(name).shortcut_text(shortcut)).clicked()
     };
     match item {
-        Item::Undo => row(ui, "Deshacer", "Ctrl+Z", can_undo).then_some(BarAction::Undo),
-        Item::Redo => row(ui, "Rehacer", "Ctrl+Shift+Z", can_redo).then_some(BarAction::Redo),
+        Item::Undo => row(ui, "Undo", "Ctrl+Z", can_undo).then_some(BarAction::Undo),
+        Item::Redo => row(ui, "Redo", "Ctrl+Shift+Z", can_redo).then_some(BarAction::Redo),
         Item::Separator => None,
         Item::Color => {
             let mut set = None;
-            ui.label(RichText::new("Color del texto").small().color(colors.text_weak));
+            ui.label(RichText::new("Text color").small().color(colors.text_weak));
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 for (name, hex) in TEXT_COLORS {
@@ -800,7 +800,7 @@ fn menu_item(ui: &mut egui::Ui, colors: &Colors, item: Item, can_undo: bool, can
                         set = Some(Format::Color(Some(hex)));
                     }
                 }
-                if ui.small_button("Sin color").clicked() {
+                if ui.small_button("No color").clicked() {
                     set = Some(Format::Color(None));
                 }
             });
@@ -809,7 +809,7 @@ fn menu_item(ui: &mut egui::Ui, colors: &Colors, item: Item, can_undo: bool, can
         }
         Item::Headings => {
             let mut set = None;
-            ui.label(RichText::new("Títulos").small().color(colors.text_weak));
+            ui.label(RichText::new("Headings").small().color(colors.text_weak));
             ui.horizontal(|ui| {
                 for (level, name, shortcut) in HEADINGS {
                     let short = if level == 0 { "Normal".to_owned() } else { format!("T{level}") };
@@ -823,16 +823,16 @@ fn menu_item(ui: &mut egui::Ui, colors: &Colors, item: Item, can_undo: bool, can
         }
         _ => {
             let (name, shortcut) = match item {
-                Item::Bold => ("Negrita", "Ctrl+B"),
-                Item::Italic => ("Cursiva", "Ctrl+I"),
-                Item::Strike => ("Tachado", "Ctrl+Shift+X"),
-                Item::Highlight => ("Resaltar", "Ctrl+Shift+H"),
-                Item::Code => ("Código", "Ctrl+E"),
-                Item::Bullet => ("Lista", "Ctrl+Shift+L"),
-                Item::Numbered => ("Lista numerada", "Ctrl+Shift+O"),
-                Item::Task => ("Tarea", "Ctrl+Shift+T"),
-                Item::Quote => ("Cita", "Ctrl+Shift+Q"),
-                Item::Link => ("Enlace", "Ctrl+K"),
+                Item::Bold => ("Bold", "Ctrl+B"),
+                Item::Italic => ("Italic", "Ctrl+I"),
+                Item::Strike => ("Strikethrough", "Ctrl+Shift+X"),
+                Item::Highlight => ("Highlight", "Ctrl+Shift+H"),
+                Item::Code => ("Code", "Ctrl+E"),
+                Item::Bullet => ("List", "Ctrl+Shift+L"),
+                Item::Numbered => ("Numbered list", "Ctrl+Shift+O"),
+                Item::Task => ("Task", "Ctrl+Shift+T"),
+                Item::Quote => ("Quote", "Ctrl+Shift+Q"),
+                Item::Link => ("Link", "Ctrl+K"),
                 _ => return None,
             };
             row(ui, name, shortcut, true).then(|| plain_format(item)).flatten().map(BarAction::Format)

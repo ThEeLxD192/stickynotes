@@ -18,7 +18,7 @@ use std::time::Instant;
 pub const AUTOSAVE_AFTER: Duration = Duration::from_millis(800);
 
 /// The line under a version set aside on closing (see [`Session::set_aside`]).
-const SET_ASIDE_NOTE: &str = "\n> Versión guardada aparte al cerrar: la nota cambió o se borró fuera de la app mientras la editabas.\n";
+const SET_ASIDE_NOTE: &str = "\n> Version set aside on closing: the note changed or was deleted outside the app while you were editing it.\n";
 
 /// Longest wait, on closing, for images still being pasted.
 const PASTE_WAIT: Duration = Duration::from_secs(3);
@@ -105,7 +105,7 @@ impl Session {
 
     fn write(&mut self, store: &Store) -> Result<bool, String> {
         let text = self.editor.doc.to_markdown();
-        store.save(&self.id, &text).map_err(|e| format!("No se pudo guardar: {e}"))?;
+        store.save(&self.id, &text).map_err(|e| format!("Could not save: {e}"))?;
         self.disk_stamp = store.stamp(&self.id);
         self.disk_text = text;
         self.dirty_since = None;
@@ -173,7 +173,7 @@ impl Session {
         }
         text.push_str(SET_ASIDE_NOTE);
         let id = store.create().and_then(|id| store.save(&id, &text).map(|()| id));
-        let id = id.map_err(|e| format!("No se pudo guardar aparte la versión en conflicto: {e}"))?;
+        let id = id.map_err(|e| format!("Could not set aside the conflicting version: {e}"))?;
         // Kept: nothing left to lose here.
         self.conflict = None;
         self.dirty_since = None;
@@ -224,14 +224,14 @@ pub fn conflict_banner(ui: &mut egui::Ui, conflict: &Conflict, colors: &Colors, 
             ui.set_width(ui.available_width());
             let (text, mine, theirs) = match conflict {
                 Conflict::Changed => (
-                    "Esta nota cambió fuera de la app mientras la editabas. No se guarda hasta que elijas.",
-                    "Quedarme con la mía",
-                    "Cargar la del disco",
+                    "This note changed outside the app while you were editing it. It is not saved until you choose.",
+                    "Keep mine",
+                    "Load the one on disk",
                 ),
                 Conflict::Deleted => (
-                    "Esta nota se borró fuera de la app mientras la editabas.",
-                    "Volver a guardarla",
-                    "Descartarla",
+                    "This note was deleted outside the app while you were editing it.",
+                    "Save it again",
+                    "Discard it",
                 ),
             };
             ui.label(egui::RichText::new(text).color(colors.text).size(if compact { 12.0 } else { 13.0 }));
@@ -308,7 +308,7 @@ mod tests {
         let aside = s.set_aside(&store).unwrap().expect("a new note");
         assert_eq!(store.load("n").unwrap(), "de otro", "the other change stays");
         let text = store.load(&aside).unwrap();
-        assert!(text.starts_with("mío\n\n> Versión guardada aparte"), "{text}");
+        assert!(text.starts_with("mío\n\n> Version set aside"), "{text}");
         assert_eq!(s.set_aside(&store), Ok(None), "only once");
         // Nothing unsaved, or no conflict: nothing set aside.
         let mut clean = Session::open(&store, "n").unwrap();

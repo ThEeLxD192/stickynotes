@@ -49,12 +49,12 @@ impl Tint {
 
     pub fn name(self) -> &'static str {
         match self {
-            Tint::Theme => "Tema",
-            Tint::Yellow => "Amarillo",
-            Tint::Pink => "Rosa",
-            Tint::Green => "Verde",
-            Tint::Blue => "Azul",
-            Tint::Purple => "Morado",
+            Tint::Theme => "Theme",
+            Tint::Yellow => "Yellow",
+            Tint::Pink => "Pink",
+            Tint::Green => "Green",
+            Tint::Blue => "Blue",
+            Tint::Purple => "Purple",
         }
     }
 
@@ -216,11 +216,11 @@ impl DesktopNote {
                 match Session::open(&store, id) {
                     Ok(session) => note.session = Some(session),
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => note.missing = true,
-                    Err(e) => note.error = Some(format!("No se pudo abrir la nota: {e}")),
+                    Err(e) => note.error = Some(format!("Could not open the note: {e}")),
                 }
                 note.store = Some(store);
             }
-            Err(e) => note.error = Some(format!("No se pudo abrir la carpeta de notas: {e}")),
+            Err(e) => note.error = Some(format!("Could not open the notes folder: {e}")),
         }
         note
     }
@@ -369,25 +369,25 @@ impl DesktopNote {
             egui::Layout::right_to_left(egui::Align::Center),
             |ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
-                let close = icons::button(ui, Icon::Close, "Quitar del escritorio (la nota sigue en la lista)", true);
+                let close = icons::button(ui, Icon::Close, "Remove from the desktop (the note stays in the list)", true);
                 buttons.push(close.rect);
                 if close.clicked() {
                     self.save_now();
                     if self.session.as_ref().is_some_and(Session::is_dirty) {
                         // Closed now, its unsaved edits would be lost.
-                        self.error = Some("Tiene cambios sin guardar: elige qué versión quedarte antes de quitarla.".to_owned());
+                        self.error = Some("It has unsaved changes: choose which version to keep before removing it.".to_owned());
                     } else {
                         self.requests.push(Request::UnpinFromDesktop(self.id.clone()));
                     }
                 }
-                let open = icons::button(ui, Icon::Open, "Abrir en el panel", true);
+                let open = icons::button(ui, Icon::Open, "Open in the panel", true);
                 buttons.push(open.rect);
                 if open.clicked() {
                     self.save_now();
                     self.requests.push(Request::OpenInPanel(self.id.clone()));
                 }
                 let tint = self.tint;
-                let menu = icons::text_menu(ui, " ", "Color de la nota", |ui| {
+                let menu = icons::text_menu(ui, " ", "Note color", |ui| {
                     ui.set_min_width(130.0);
                     for option in Tint::ALL {
                         let size = egui::vec2(ui.available_width().max(120.0), 24.0);
@@ -426,7 +426,7 @@ impl DesktopNote {
                         let bar = egui::Rect::from_x_y_ranges(before..=ui.cursor().left(), ui.max_rect().y_range());
                         buttons.push(bar);
                     } else {
-                        let title = self.session.as_ref().map_or_else(|| "Nota".to_owned(), |s| s.editor.title());
+                        let title = self.session.as_ref().map_or_else(|| "Note".to_owned(), |s| s.editor.title());
                         ui.add(
                             egui::Label::new(RichText::new(title).small().strong().color(colors.text_weak))
                                 .truncate()
@@ -448,15 +448,15 @@ impl DesktopNote {
         if let Some(error) = self.error.clone() {
             ui.horizontal_wrapped(|ui| {
                 ui.colored_label(colors.danger, RichText::new(error).small());
-                if ui.small_button("Cerrar").clicked() {
+                if ui.small_button("Close").clicked() {
                     self.error = None;
                 }
             });
         }
         if self.missing {
             ui.add_space(8.0);
-            ui.label(RichText::new("Esta nota ya no existe.").color(colors.text_weak));
-            if ui.button("Quitar del escritorio").clicked() {
+            ui.label(RichText::new("This note no longer exists.").color(colors.text_weak));
+            if ui.button("Remove from the desktop").clicked() {
                 self.requests.push(Request::UnpinFromDesktop(self.id.clone()));
             }
             return;

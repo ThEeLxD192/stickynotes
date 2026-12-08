@@ -44,18 +44,18 @@ const NAMESPACE: &str = "stickynotes";
 /// Longest wait for the monitors' names before showing desktop notes.
 const WAIT_FOR_OUTPUTS: std::time::Duration = std::time::Duration::from_millis(1500);
 
-const USAGE: &str = "Uso:
-  stickynotes                abre el panel de notas
-  stickynotes toggle         lo abre, o lo cierra si ya está abierto
-  stickynotes new            crea una nota y la abre
-  stickynotes open <id>      abre la nota <id>
-  stickynotes desktop        muestra las notas del escritorio, sin el panel
-                             (para el inicio de sesión)
-  stickynotes quit           cierra el panel y las notas del escritorio
-  stickynotes list --json    lista las notas (id, título, modificada,
-                             si está en el escritorio) y sale
+const USAGE: &str = "Usage:
+  stickynotes                opens the notes panel
+  stickynotes toggle         opens it, or closes it if it is open
+  stickynotes new            creates a note and opens it
+  stickynotes open <id>      opens note <id>
+  stickynotes desktop        shows the desktop notes, without the panel
+                             (for login)
+  stickynotes quit           closes the panel and the desktop notes
+  stickynotes list --json    lists the notes (id, title, modified, whether
+                             it is on the desktop) and exits
 
-Si stickynotes ya está abierto, el comando va a esa instancia.";
+If stickynotes is already open, the command goes to that instance.";
 
 /// What wakes the main loop.
 enum LoopEvent {
@@ -638,7 +638,7 @@ fn main() {
             return;
         }
         _ => {
-            eprintln!("stickynotes: argumentos no válidos\n\n{USAGE}");
+            eprintln!("stickynotes: invalid arguments\n\n{USAGE}");
             std::process::exit(2);
         }
     };

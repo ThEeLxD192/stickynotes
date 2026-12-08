@@ -249,7 +249,7 @@ impl Editor {
                         if external && undo {
                             // Saved over the file: say so, it may surprise.
                             out.error = Some(
-                                "Deshiciste un cambio que llegó de fuera de la app; Ctrl+Shift+Z lo rehace.".to_owned(),
+                                "You undid a change that came from outside the app; Ctrl+Shift+Z redoes it.".to_owned(),
                             );
                         }
                     }
@@ -324,8 +324,8 @@ impl Editor {
                         .layouter(&mut layouter);
                     if empty_doc {
                         edit = edit.hint_text(
-                            "Escribe aquí… La primera línea es el título.\n\
-                             Pega imágenes con Ctrl+V.",
+                            "Write here… The first line is the title.\n\
+                             Paste images with Ctrl+V.",
                         );
                     }
                     let mut shown = edit.show(ui);
@@ -418,21 +418,21 @@ impl Editor {
                         ui.painter().rect_filled(response.rect, 8, colors.base.gamma_multiply(0.55));
                     }
                     response.context_menu(|ui| {
-                        if ui.button("Tamaño original").clicked() {
+                        if ui.button("Original size").clicked() {
                             action = Some(Action::SetWidth(uid, None));
                         }
-                        if ui.button("Ancho completo").clicked() {
+                        if ui.button("Full width").clicked() {
                             action = Some(Action::SetWidth(uid, Some(full_width)));
                         }
                         ui.separator();
-                        if ui.button("Copiar imagen").clicked() {
+                        if ui.button("Copy image").clicked() {
                             action = Some(Action::CopyImage(file.clone()));
                         }
-                        if ui.button("Abrir con la app predeterminada").clicked() {
+                        if ui.button("Open with the default app").clicked() {
                             action = Some(Action::OpenImage(file.clone()));
                         }
                         ui.separator();
-                        if ui.button("Quitar de la nota").clicked() {
+                        if ui.button("Remove from the note").clicked() {
                             action = Some(Action::RemoveImage(index));
                         }
                     });
@@ -482,12 +482,12 @@ impl Editor {
             }
             Some(Action::CopyImage(file)) => {
                 if let Err(e) = clipboard::copy_image(&file) {
-                    out.error = Some(format!("No se pudo copiar la imagen: {e}"));
+                    out.error = Some(format!("Could not copy the image: {e}"));
                 }
             }
             Some(Action::OpenImage(file)) => {
                 if let Err(e) = clipboard::open_externally(&file) {
-                    out.error = Some(format!("No se pudo abrir la imagen: {e}"));
+                    out.error = Some(format!("Could not open the image: {e}"));
                 }
             }
             Some(Action::FocusEnd) => {
@@ -633,7 +633,7 @@ impl Editor {
             Ok(())
         })();
         if let Err(e) = result {
-            out.error = Some(format!("No se pudo pegar la imagen: {e}"));
+            out.error = Some(format!("Could not paste the image: {e}"));
         }
         self.insert_pasted(images, None, out);
     }
@@ -648,7 +648,7 @@ impl Editor {
             }
             Err(TryRecvError::Empty) => true,
             Err(TryRecvError::Disconnected) => {
-                arrived.push((Err(std::io::Error::other("se cortó la lectura del portapapeles")), pasting.spot));
+                arrived.push((Err(std::io::Error::other("reading the clipboard was cut off")), pasting.spot));
                 false
             }
         });
@@ -667,7 +667,7 @@ impl Editor {
             let result = pasting
                 .data
                 .recv_timeout(left)
-                .unwrap_or_else(|_| Err(std::io::Error::other("la imagen no llegó a tiempo")));
+                .unwrap_or_else(|_| Err(std::io::Error::other("the image did not arrive in time")));
             self.save_pasted(store, result, pasting.spot, &mut out);
         }
         out
@@ -676,12 +676,12 @@ impl Editor {
     /// Saves a pasted image's data and puts it where Ctrl+V was pressed.
     fn save_pasted(&mut self, store: &Store, result: PastedData, spot: Option<(u64, usize)>, out: &mut EditorOutput) {
         let saved = result.and_then(|(mime, bytes)| {
-            let stem = chrono::Local::now().format("pegado-%Y%m%d-%H%M%S").to_string();
+            let stem = chrono::Local::now().format("pasted-%Y%m%d-%H%M%S").to_string();
             store.add_attachment(&self.note_id, &stem, clipboard::extension_for(&mime), &bytes)
         });
         match saved {
             Ok(path) => self.insert_pasted(vec![(String::new(), path)], spot, out),
-            Err(e) => out.error = Some(format!("No se pudo pegar la imagen: {e}")),
+            Err(e) => out.error = Some(format!("Could not paste the image: {e}")),
         }
     }
 
@@ -711,14 +711,14 @@ impl Editor {
         };
         let files = clipboard::image_files_in_uri_list(&uri_list);
         if files.is_empty() {
-            out.error = Some("Solo se pueden soltar imágenes (png, jpg, webp, gif o bmp).".to_owned());
+            out.error = Some("Only images can be dropped (png, jpg, webp, gif or bmp).".to_owned());
             return;
         }
         let mut images = Vec::new();
         for file in files {
             match store.import_attachment(&self.note_id, &file) {
                 Ok(path) => images.push((String::new(), path)),
-                Err(e) => out.error = Some(format!("No se pudo agregar {}: {e}", file.display())),
+                Err(e) => out.error = Some(format!("Could not add {}: {e}", file.display())),
             }
         }
         if images.is_empty() {
@@ -773,7 +773,7 @@ impl Editor {
             painter.text(
                 area.center_top() + egui::vec2(0.0, 16.0),
                 egui::Align2::CENTER_TOP,
-                "Suelta para agregar las imágenes aquí",
+                "Drop to add the images here",
                 egui::FontId::proportional(13.0),
                 colors.accent,
             );
@@ -834,7 +834,7 @@ impl Editor {
         {
             ctx.input_mut(|i| i.events.retain(|e| !matches!(e, Event::Copy)));
             if let Err(e) = clipboard::copy_image(&store.resolve(path)) {
-                out.error = Some(format!("No se pudo copiar la imagen: {e}"));
+                out.error = Some(format!("Could not copy the image: {e}"));
             }
         }
     }
@@ -950,7 +950,7 @@ fn image_block(
             response
         }
         Entry::Failed(error) => {
-            let text = format!("No se pudo cargar {path_in_note}\n{error}");
+            let text = format!("Could not load {path_in_note}\n{error}");
             egui::Frame::new()
                 .fill(colors.card)
                 .stroke(egui::Stroke::new(1.0, colors.danger))
@@ -1331,7 +1331,7 @@ mod tests {
         assert_eq!(h.markdown(), "de otro lado");
         let out = h.key_with(Modifiers::COMMAND, Key::Z);
         assert!(out.changed, "going back is an edit, saved over the file");
-        assert!(out.error.is_some_and(|e| e.contains("de fuera")), "and it says so");
+        assert!(out.error.is_some_and(|e| e.contains("from outside")), "and it says so");
         assert_eq!(h.markdown(), "mío");
     }
 
@@ -1358,7 +1358,7 @@ mod tests {
         let out = h.editor.wait_for_pastes(&h.store, std::time::Duration::from_secs(1));
         assert!(out.changed && out.error.is_none());
         let markdown = h.markdown();
-        assert!(markdown.starts_with("u\n![](attachments/nota/pegado-"), "{markdown}");
+        assert!(markdown.starts_with("u\n![](attachments/nota/pasted-"), "{markdown}");
         assert!(markdown.ends_with(".png)\nno\n![](x.png)\ndos"), "{markdown}");
 
         // A read that never sends: reported, not silently dropped.

@@ -43,7 +43,7 @@ fn smooth(light: bool, symmetric_rendering: bool, preserve_linear_metrics: bool)
     })
 }
 
-/// How every UI font is rendered ("Nítido", chosen by the user on a 1080p,
+/// How every UI font is rendered ("Sharp", the option the user picked on a 1080p,
 /// scale-1 monitor): stems snap to whole pixels both ways.
 pub fn crisp() -> FontTweak {
     FontTweak {

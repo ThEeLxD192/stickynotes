@@ -77,7 +77,7 @@ pub fn read(mime: &str) -> io::Result<Vec<u8>> {
         .stderr(Stdio::null())
         .output()?;
     if !out.status.success() || out.stdout.is_empty() {
-        return Err(io::Error::other(format!("el portapapeles no tiene {mime}")));
+        return Err(io::Error::other(format!("the clipboard has no {mime}")));
     }
     Ok(out.stdout)
 }

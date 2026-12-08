@@ -337,13 +337,13 @@ fn css_color(value: &str) -> Option<Color32> {
         return Some(color);
     }
     let name = match value.to_ascii_lowercase().as_str() {
-        "red" => "Rojo",
-        "orange" => "Naranja",
-        "yellow" => "Amarillo",
-        "green" => "Verde",
-        "blue" => "Azul",
-        "purple" | "violet" => "Morado",
-        "gray" | "grey" => "Gris",
+        "red" => "Red",
+        "orange" => "Orange",
+        "yellow" => "Yellow",
+        "green" => "Green",
+        "blue" => "Blue",
+        "purple" | "violet" => "Purple",
+        "gray" | "grey" => "Gray",
         _ => return None,
     };
     crate::format::TEXT_COLORS

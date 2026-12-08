@@ -32,7 +32,7 @@ const PANEL_INSET: f32 = 4.0;
 
 /// How often the notes folder is checked for notes added or changed
 /// elsewhere.
-/// How long "Deshacer" stays offered after moving a note to the trash.
+/// How long "Undo" stays offered after moving a note to the trash.
 const UNDO_TRASH_FOR: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -98,10 +98,10 @@ pub struct NotesApp {
     trash: Vec<TrashedNote>,
     /// The note shown from the trash.
     trash_selected: Option<String>,
-    /// "Eliminar" or "Vaciar" was clicked once: the next click confirms.
+    /// "Eliminar" or "Empty" was clicked once: the next click confirms.
     confirm_delete: Option<String>,
     confirm_empty: bool,
-    /// The last note moved to the trash (its name there), for "Deshacer".
+    /// The last note moved to the trash (its name there), for "Undo".
     last_trashed: Option<(String, Instant)>,
     dir_stamp: Option<SystemTime>,
     /// Notes shown on the desktop (the main loop keeps this up to date).
@@ -142,7 +142,7 @@ impl NotesApp {
         };
         match store {
             Ok(store) => app.store = Some(store),
-            Err(e) => app.error = Some(format!("No se pudo abrir la carpeta de notas: {e}")),
+            Err(e) => app.error = Some(format!("Could not open the notes folder: {e}")),
         }
         app.reload_list();
         if let Some(first) = app.sorted_notes().first().map(|n| n.id.clone()) {
@@ -160,7 +160,7 @@ impl NotesApp {
         self.dir_stamp = store.dir_stamp();
         match store.list_reusing(&self.notes) {
             Ok(notes) => self.notes = notes,
-            Err(e) => self.error = Some(format!("No se pudieron leer las notas: {e}")),
+            Err(e) => self.error = Some(format!("Could not read the notes: {e}")),
         }
         // Pins of notes that no longer exist go away.
         let before = self.prefs.pinned.len();
@@ -175,7 +175,7 @@ impl NotesApp {
         let Some(store) = &self.store else { return };
         match store.list_trash() {
             Ok(trash) => self.trash = trash,
-            Err(e) => self.error = Some(format!("No se pudo leer la papelera: {e}")),
+            Err(e) => self.error = Some(format!("Could not read the trash: {e}")),
         }
         if self.trash_selected.as_ref().is_some_and(|s| !self.trash.iter().any(|t| &t.name == s)) {
             self.trash_selected = None;
@@ -232,7 +232,7 @@ impl NotesApp {
         self.save_now();
         if self.session.as_ref().is_some_and(Session::is_dirty) {
             self.error.get_or_insert_with(|| {
-                "Esta nota tiene cambios sin guardar: elige qué versión quedarte antes de abrir otra.".to_owned()
+                "This note has unsaved changes: choose which version to keep before opening another.".to_owned()
             });
             return false;
         }
@@ -254,7 +254,7 @@ impl NotesApp {
                 self.session = Some(session);
                 self.view = View::Notes;
             }
-            Err(e) => self.error = Some(format!("No se pudo abrir la nota: {e}")),
+            Err(e) => self.error = Some(format!("Could not open the note: {e}")),
         }
     }
 
@@ -276,7 +276,7 @@ impl NotesApp {
         if self.notes.iter().any(|n| n.id == id) {
             self.open(id);
         } else {
-            self.error = Some(format!("No existe la nota {id}"));
+            self.error = Some(format!("There is no note {id}"));
         }
     }
 
@@ -311,7 +311,7 @@ impl NotesApp {
                 self.reload_list();
                 self.open(&id);
             }
-            Err(e) => self.error = Some(format!("No se pudo crear la nota: {e}")),
+            Err(e) => self.error = Some(format!("Could not create the note: {e}")),
         }
     }
 
@@ -323,7 +323,7 @@ impl NotesApp {
         match store.trash(id) {
             Ok(name) => self.last_trashed = Some((name, Instant::now())),
             Err(e) => {
-                self.error = Some(format!("No se pudo borrar la nota: {e}"));
+                self.error = Some(format!("Could not move the note to the trash: {e}"));
                 return;
             }
         }
@@ -345,7 +345,7 @@ impl NotesApp {
                 self.reload_trash();
                 self.open(&id);
             }
-            Err(e) => self.error = Some(format!("No se pudo restaurar la nota: {e}")),
+            Err(e) => self.error = Some(format!("Could not restore the note: {e}")),
         }
     }
 
@@ -556,15 +556,15 @@ impl NotesApp {
             .show(ui, |ui| {
                 let mut buttons = Vec::new();
                 ui.horizontal(|ui| {
-                    let new = ui.button("+ Nueva").on_hover_text("Ctrl+N");
+                    let new = ui.button("+ New").on_hover_text("Ctrl+N");
                     buttons.push(new.rect);
                     if new.clicked() {
                         self.create();
                     }
                     let current = self.current_id().filter(|_| self.view == View::Notes);
                     let delete = ui
-                        .add_enabled(current.is_some(), egui::Button::new("Borrar"))
-                        .on_hover_text("La nota se mueve a la papelera");
+                        .add_enabled(current.is_some(), egui::Button::new("Delete"))
+                        .on_hover_text("The note moves to the trash");
                     buttons.push(delete.rect);
                     if delete.clicked()
                         && let Some(id) = &current
@@ -575,12 +575,12 @@ impl NotesApp {
                     let desktop = ui
                         .add_enabled(
                             current.is_some(),
-                            egui::Button::new("En el escritorio").selected(on_desktop),
+                            egui::Button::new("On the desktop").selected(on_desktop),
                         )
                         .on_hover_text(if on_desktop {
-                            "Quitar la nota del escritorio"
+                            "Take the note off the desktop"
                         } else {
-                            "Pegar la nota en el escritorio, debajo de las ventanas"
+                            "Stick the note on the desktop, below the windows"
                         });
                     buttons.push(desktop.rect);
                     if desktop.clicked()
@@ -590,7 +590,7 @@ impl NotesApp {
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let close = ui.button("Cerrar").on_hover_text("Esc");
+                        let close = ui.button("Close").on_hover_text("Esc");
                         buttons.push(close.rect);
                         if close.clicked() {
                             self.close_requested = true;
@@ -599,23 +599,23 @@ impl NotesApp {
                             && self.view == View::Notes
                         {
                             let (status, color) = if session.conflict.is_some() {
-                                ("Sin guardar", colors.danger)
+                                ("Unsaved", colors.danger)
                             } else if session.is_dirty() {
-                                ("Guardando…", colors.text_weak)
+                                ("Saving…", colors.text_weak)
                             } else {
-                                ("Guardado", colors.text_weak)
+                                ("Saved", colors.text_weak)
                             };
                             ui.label(RichText::new(status).color(color).small());
                         }
                     });
                 });
-                // "Deshacer" for a moment after moving a note to the trash. On its
-                // own row: on the first one it ran into "Guardado" in a narrow panel.
+                // "Undo" for a moment after moving a note to the trash. On its
+                // own row: on the first one it ran into "Saved" in a narrow panel.
                 if let Some((name, at)) = self.last_trashed.clone() {
                     if at.elapsed() < UNDO_TRASH_FOR {
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new("Nota en la papelera").color(colors.text_weak).small());
-                            let undo = ui.small_button("Deshacer");
+                            ui.label(RichText::new("Note moved to the trash").color(colors.text_weak).small());
+                            let undo = ui.small_button("Undo");
                             buttons.push(undo.rect);
                             if undo.clicked() {
                                 self.last_trashed = None;
@@ -630,7 +630,7 @@ impl NotesApp {
                 if let Some(error) = self.error.clone() {
                     ui.horizontal(|ui| {
                         ui.colored_label(colors.danger, error);
-                        let dismiss = ui.small_button("Cerrar");
+                        let dismiss = ui.small_button("Close");
                         buttons.push(dismiss.rect);
                         if dismiss.clicked() {
                             self.error = None;
@@ -664,7 +664,7 @@ impl NotesApp {
         let colors = self.theme.colors;
         match self.view {
             View::Notes => {
-                let label = RichText::new("      Papelera").color(colors.text_weak);
+                let label = RichText::new("      Trash").color(colors.text_weak);
                 let response = ui.add(egui::Button::new(label).frame(false));
                 let icon = egui::Rect::from_min_size(response.rect.left_top(), egui::vec2(24.0, response.rect.height()));
                 crate::icons::paint(ui.painter(), icon, crate::icons::Icon::Trash, colors.text_weak);
@@ -680,7 +680,7 @@ impl NotesApp {
             View::Trash => {
                 ui.horizontal(|ui| {
                     // Drawn, like the trash icon: the font has no "←".
-                    let label = RichText::new("      Notas").color(colors.text_weak);
+                    let label = RichText::new("      Notes").color(colors.text_weak);
                     let response = ui.add(egui::Button::new(label).frame(false));
                     let icon = egui::Rect::from_min_size(response.rect.left_top(), egui::vec2(24.0, response.rect.height()));
                     crate::icons::paint(ui.painter(), icon, crate::icons::Icon::Back, colors.text_weak);
@@ -688,18 +688,18 @@ impl NotesApp {
                         self.view = View::Notes;
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let label = if self.confirm_empty { "¿Seguro? Vaciar" } else { "Vaciar" };
+                        let label = if self.confirm_empty { "Sure? Empty" } else { "Empty" };
                         let button = egui::Button::new(RichText::new(label).color(colors.danger));
                         let response = ui
                             .add_enabled(!self.trash.is_empty(), button)
-                            .on_hover_text("Borra para siempre las notas de la papelera y sus imágenes");
+                            .on_hover_text("Deletes the notes in the trash and their images for good");
                         if response.clicked() {
                             if self.confirm_empty {
                                 self.confirm_empty = false;
                                 if let Some(store) = &self.store
                                     && let Err(e) = store.empty_trash()
                                 {
-                                    self.error = Some(format!("No se pudo vaciar la papelera: {e}"));
+                                    self.error = Some(format!("Could not empty the trash: {e}"));
                                 }
                                 self.reload_trash();
                             } else {
@@ -718,14 +718,14 @@ impl NotesApp {
             let sort_width = 30.0;
             let search = egui::TextEdit::singleline(&mut self.search)
                 .id(Self::search_id())
-                .hint_text("Buscar…  Ctrl+F")
+                .hint_text("Search…  Ctrl+F")
                 .desired_width(ui.available_width() - sort_width - ui.spacing().item_spacing.x);
             ui.add(search);
             let sort = self.prefs.sort;
-            crate::icons::menu(ui, crate::icons::Icon::Sort, "Ordenar", |ui| {
-                ui.label(RichText::new("Ordenar por").small().color(colors.text_weak));
+            crate::icons::menu(ui, crate::icons::Icon::Sort, "Sort", |ui| {
+                ui.label(RichText::new("Sort by").small().color(colors.text_weak));
                 for (value, name) in
-                    [(Sort::Modified, "Última edición"), (Sort::Created, "Creación"), (Sort::Title, "Título")]
+                    [(Sort::Modified, "Last edited"), (Sort::Created, "Created"), (Sort::Title, "Title")]
                 {
                     if ui.radio(sort == value, name).clicked() {
                         self.prefs.sort = value;
@@ -745,7 +745,7 @@ impl NotesApp {
             let notes = self.sorted_notes();
             if notes.is_empty() {
                 ui.add_space(8.0);
-                let empty = if self.notes.is_empty() { "Todavía no hay notas." } else { "Ninguna nota coincide." };
+                let empty = if self.notes.is_empty() { "No notes yet." } else { "No note matches." };
                 ui.label(RichText::new(empty).color(colors.text_weak));
             }
             for note in notes {
@@ -771,7 +771,7 @@ impl NotesApp {
                             if pinned {
                                 let (rect, response) = ui.allocate_exact_size(egui::vec2(12.0, 16.0), egui::Sense::hover());
                                 crate::icons::paint(ui.painter(), rect, crate::icons::Icon::Pin, colors.accent);
-                                response.on_hover_text("Fijada arriba");
+                                response.on_hover_text("Pinned to the top");
                             }
                             ui.add(egui::Label::new(RichText::new(title).color(colors.text)).truncate());
                         });
@@ -784,7 +784,7 @@ impl NotesApp {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(relative_time(ui.ctx(), note.modified)).small().color(colors.text_weak));
                             if on_desktop {
-                                ui.label(RichText::new("· en el escritorio").small().color(colors.accent));
+                                ui.label(RichText::new("· on the desktop").small().color(colors.accent));
                             }
                         });
                     })
@@ -795,24 +795,24 @@ impl NotesApp {
                     clicked = Some(note.id.clone());
                 }
                 response.context_menu(|ui| {
-                    let pin = if pinned { "Desfijar" } else { "Fijar arriba" };
+                    let pin = if pinned { "Unpin" } else { "Pin to the top" };
                     if ui.button(pin).clicked() {
                         menu_action = Some(ListAction::Pin(note.id.clone()));
                     }
-                    let desktop = if on_desktop { "Quitar del escritorio" } else { "Poner en el escritorio" };
+                    let desktop = if on_desktop { "Take off the desktop" } else { "Put on the desktop" };
                     if ui.button(desktop).clicked() {
                         menu_action = Some(ListAction::Desktop(note.id.clone()));
                     }
                     let has_versions = self.store.as_ref().is_some_and(|s| s.history_dir(&note.id).is_dir());
                     let versions = ui
-                        .add_enabled(has_versions, egui::Button::new("Versiones anteriores…"))
-                        .on_hover_text("Abre la carpeta con las versiones guardadas de esta nota")
-                        .on_disabled_hover_text("Todavía no hay versiones anteriores de esta nota");
+                        .add_enabled(has_versions, egui::Button::new("Older versions…"))
+                        .on_hover_text("Opens the folder with the saved versions of this note")
+                        .on_disabled_hover_text("This note has no older versions yet");
                     if versions.clicked() {
                         menu_action = Some(ListAction::History(note.id.clone()));
                     }
                     ui.separator();
-                    if ui.button(RichText::new("Mover a la papelera").color(colors.danger)).clicked() {
+                    if ui.button(RichText::new("Move to the trash").color(colors.danger)).clicked() {
                         menu_action = Some(ListAction::Trash(note.id.clone()));
                     }
                 });
@@ -830,7 +830,7 @@ impl NotesApp {
                 if let Some(store) = &self.store
                     && let Err(e) = crate::clipboard::open_externally(&store.history_dir(&id))
                 {
-                    self.error = Some(format!("No se pudo abrir la carpeta de versiones: {e}"));
+                    self.error = Some(format!("Could not open the versions folder: {e}"));
                 }
             }
             None => {}
@@ -839,13 +839,13 @@ impl NotesApp {
 
     fn trash_list(&mut self, ui: &mut egui::Ui) {
         let colors = self.theme.colors;
-        ui.label(RichText::new("Papelera").strong().color(colors.text));
+        ui.label(RichText::new("Trash").strong().color(colors.text));
         ui.add_space(4.0);
         let mut clicked = None;
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             if self.trash.is_empty() {
                 ui.add_space(8.0);
-                ui.label(RichText::new("La papelera está vacía.").color(colors.text_weak));
+                ui.label(RichText::new("The trash is empty.").color(colors.text_weak));
             }
             for note in &self.trash {
                 let selected = self.trash_selected.as_deref() == Some(&note.name);
@@ -858,7 +858,7 @@ impl NotesApp {
                         ui.set_width(ui.available_width());
                         ui.add(egui::Label::new(RichText::new(&note.title).color(colors.text_weak)).truncate());
                         ui.label(
-                            RichText::new(format!("borrada {}", relative_time(ui.ctx(), note.trashed)))
+                            RichText::new(format!("deleted {}", relative_time(ui.ctx(), note.trashed)))
                                 .small()
                                 .color(colors.text_weak),
                         );
@@ -883,7 +883,7 @@ impl NotesApp {
         let colors = self.theme.colors;
         let (Some(session), Some(store)) = (&mut self.session, &self.store) else {
             ui.centered_and_justified(|ui| {
-                ui.label(RichText::new("Crea una nota con + Nueva (Ctrl+N)").color(colors.text_weak));
+                ui.label(RichText::new("Create a note with + New (Ctrl+N)").color(colors.text_weak));
             });
             return;
         };
@@ -932,27 +932,27 @@ impl NotesApp {
         else {
             ui.centered_and_justified(|ui| {
                 let text = if self.trash.is_empty() {
-                    "Las notas borradas aparecen aquí."
+                    "Deleted notes show up here."
                 } else {
-                    "Elige una nota para verla o restaurarla."
+                    "Pick a note to see or restore it."
                 };
                 ui.label(RichText::new(text).color(colors.text_weak));
             });
             return;
         };
         ui.horizontal(|ui| {
-            if ui.button("Restaurar").on_hover_text("Vuelve a la lista de notas").clicked() {
+            if ui.button("Restore").on_hover_text("Back to the note list").clicked() {
                 self.restore(&note.name);
             }
             let confirming = self.confirm_delete.as_deref() == Some(&note.name);
-            let label = if confirming { "¿Seguro? Eliminar" } else { "Eliminar para siempre" };
+            let label = if confirming { "Sure? Delete" } else { "Delete for good" };
             if ui.button(RichText::new(label).color(colors.danger)).clicked() {
                 if confirming {
                     self.confirm_delete = None;
                     if let Some(store) = &self.store
                         && let Err(e) = store.delete_trashed(&note.name)
                     {
-                        self.error = Some(format!("No se pudo eliminar la nota: {e}"));
+                        self.error = Some(format!("Could not delete the note: {e}"));
                     }
                     self.reload_trash();
                     self.trash_selected = self.trash.first().map(|t| t.name.clone());
@@ -1024,7 +1024,7 @@ fn snippet(text: &str, folded: &str, query: &str) -> Option<String> {
 }
 
 /// "hace 3 min"... Asks `ctx` for a frame when the text will change: the
-/// list has no timer of its own, and would keep saying "hace un momento".
+/// list has no timer of its own, and would keep saying "just now".
 pub fn relative_time(ctx: &egui::Context, t: SystemTime) -> String {
     let secs = SystemTime::now().duration_since(t).map(|d| d.as_secs()).unwrap_or(0);
     let next_change = match secs {
@@ -1037,9 +1037,9 @@ pub fn relative_time(ctx: &egui::Context, t: SystemTime) -> String {
         ctx.request_repaint_after(Duration::from_secs(next - secs));
     }
     match secs {
-        0..60 => "hace un momento".to_owned(),
-        60..3600 => format!("hace {} min", secs / 60),
-        3600..86400 => format!("hace {} h", secs / 3600),
+        0..60 => "just now".to_owned(),
+        60..3600 => format!("{} min ago", secs / 60),
+        3600..86400 => format!("{} h ago", secs / 3600),
         _ => {
             let dt: chrono::DateTime<chrono::Local> = t.into();
             dt.format("%d/%m/%Y").to_string()

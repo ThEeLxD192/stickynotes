@@ -4,9 +4,6 @@ Notes with text and images for Hyprland, in Rust with egui, drawn straight on
 Wayland (no winit): a floating panel with all the notes, and single notes
 stuck on the desktop with layer-shell.
 
-The interface is in Spanish; below, its labels are quoted as they appear,
-with their meaning in parentheses.
-
 ## Usage
 
 It uses [egui-wayland](https://github.com/ThEeLxD192/egui-wayland) by path:
@@ -66,7 +63,7 @@ edge or the corner; its position and size are saved in
 `$XDG_STATE_HOME/stickynotes/panel.json` (the first time it opens centered).
 It is a layer-shell surface. It takes the keyboard when it opens and when you
 click it; the other windows stay usable (for example, to drag images from
-Dolphin). `Esc` or "Cerrar" (Close) closes it (saving first).
+Dolphin). `Esc` or "Close" closes it (saving first).
 
 There is a single instance: if one is running (with the panel, or with only
 desktop notes), commands reach it through `$XDG_RUNTIME_DIR/stickynotes.sock`
@@ -90,9 +87,9 @@ does a desktop note).
 - The arrows button sorts by last edit, creation or title.
 - Right click on a note: pin it to the top, put it on the desktop, see its
   older versions or move it to the trash.
-- "Papelera" (Trash), at the bottom: the deleted notes, with their text;
+- "Trash", at the bottom: the deleted notes, with their text;
   they can be restored (with their images) or deleted for good, one or all.
-  When a note is deleted, the panel offers "Deshacer" (Undo) for a few
+  When a note is deleted, the panel offers "Undo" for a few
   seconds.
 
 ## Format
@@ -139,8 +136,8 @@ Images:
 - Images dragged from the file manager drop where the mouse pointer is.
 - Dragging an image moves it elsewhere in the note.
 - The handle at the bottom right corner resizes it. The width is saved as in
-  Obsidian (`![|300](file.png)`); right click → "Tamaño original" (Original
-  size) removes it.
+  Obsidian (`![|300](file.png)`); right click → "Original size" removes
+  it.
 - Clicking an image selects it: `Delete`/`Backspace` removes it, `Ctrl+C`
   copies it, the arrows or `Enter` go back to the text. Right click: copy,
   open or remove.
@@ -153,7 +150,7 @@ image is selected, it first deselects it). Notes also save on their own
 
 ## Desktop notes
 
-"En el escritorio" (On the desktop), in the panel's bar or on right click in
+"On the desktop", in the panel's bar or on right click in
 the list, sticks the note on the desktop: above the wallpaper and below the
 windows, on its monitor. You type in it directly (with a reduced format bar
 while it has the keyboard), move it by its header and resize it from its
@@ -196,8 +193,8 @@ copied to `notes/attachments/<id>/` and the note links them with
 
 Older versions: before a note changes, its text on disk is saved to
 `notes/.history/<id>/<date>.md`, at most once every 10 minutes and up to 30
-per note (the oldest are deleted). Right click on the note → "Versiones
-anteriores…" (Older versions) opens that folder. Deleting a note for good
+per note (the oldest are deleted). Right click on the note → "Older
+versions…" opens that folder. Deleting a note for good
 also deletes its versions. Like `.trash`, Obsidian doesn't show it.
 
 What belongs to this computer and not to the notes stays in

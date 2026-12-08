@@ -418,7 +418,7 @@ impl Store {
     pub fn import_attachment(&self, id: &str, source: &std::path::Path) -> io::Result<String> {
         let dir = self.attachments_dir(id);
         fs::create_dir_all(&dir)?;
-        let stem = source.file_stem().and_then(|s| s.to_str()).unwrap_or("imagen");
+        let stem = source.file_stem().and_then(|s| s.to_str()).unwrap_or("image");
         let ext = source.extension().and_then(|s| s.to_str()).unwrap_or("png").to_ascii_lowercase();
         let target = free_path(&dir, &sanitize(stem), &format!(".{ext}"));
         fs::copy(source, &target)?;
@@ -430,7 +430,7 @@ impl Store {
             .ok()
             .and_then(|p| p.to_str())
             .map(str::to_owned)
-            .ok_or_else(|| io::Error::other("ruta de adjunto inválida"))
+            .ok_or_else(|| io::Error::other("invalid attachment path"))
     }
 }
 
@@ -559,7 +559,7 @@ fn sanitize(stem: &str) -> String {
         .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
         .collect();
     let clean = clean.trim_matches('-');
-    if clean.is_empty() { "imagen".to_owned() } else { clean.chars().take(60).collect() }
+    if clean.is_empty() { "image".to_owned() } else { clean.chars().take(60).collect() }
 }
 
 /// Lowercase without accents, for searching: "Canción" finds "cancion".
@@ -589,7 +589,7 @@ pub fn title_of(text: &str) -> String {
         .find(|l| !l.is_empty())
         .unwrap_or("");
     if line.is_empty() {
-        return "Nota sin título".to_owned();
+        return "Untitled note".to_owned();
     }
     let mut title: String = line.chars().take(60).collect();
     if line.chars().count() > 60 {
@@ -713,6 +713,6 @@ mod tests {
     #[test]
     fn title_skips_blank_lines_and_heading_marks() {
         assert_eq!(title_of("\n\n## Compras  \n- pan"), "Compras");
-        assert_eq!(title_of("   \n"), "Nota sin título");
+        assert_eq!(title_of("   \n"), "Untitled note");
     }
 }
