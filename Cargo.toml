@@ -9,7 +9,8 @@ license = "MIT"
 # UI
 egui = { version = "0.38", features = ["default_fonts"] }
 
-# Wayland backend, shared with launcher: ~/Repositories/egui-wayland
+# Wayland backend shared with the bar, launcher and notifications
+# (github.com/ThEeLxD192/egui-wayland, cloned next to this folder)
 egui-wayland = { path = "../egui-wayland" }
 smithay-client-toolkit = "0.21.1"
 wayland-client = "0.31.15"

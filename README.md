@@ -6,6 +6,9 @@ sueltas pegadas en el escritorio con layer-shell.
 
 ## Uso
 
+Usa [egui-wayland](https://github.com/ThEeLxD192/egui-wayland) por ruta:
+clónalo junto a esta carpeta.
+
 ```sh
 cargo build --release
 install -Dm755 target/release/stickynotes ~/.local/bin/stickynotes
@@ -64,8 +67,8 @@ ventanas siguen usables (por ejemplo, para arrastrar imágenes desde Dolphin).
 
 Solo hay una instancia: si ya está corriendo (con el panel o solo con notas en
 el escritorio), los comandos le llegan por `$XDG_RUNTIME_DIR/stickynotes.sock` (o
-`$STICKYNOTES_SOCKET`). Así lo usa la barra de Quickshell (píldora de notas, y
-`qs ipc call notes toggle` para un atajo). Junto al socket queda
+`$STICKYNOTES_SOCKET`). Así lo usa la [barra](https://github.com/ThEeLxD192/bar)
+(su botón de notas). Junto al socket queda
 `stickynotes.lock`: con él, dos `stickynotes` lanzados en el mismo instante no
 quedan abiertos los dos; el segundo le pasa su comando al primero.
 
@@ -200,17 +203,17 @@ Lo que es de este equipo y no de las notas queda en
 
 ## Colores
 
-Toma la paleta que `set-wallpaper.sh` (config de Quickshell) escribe en
+Toma la paleta que `set-wallpaper.sh` (de la barra) escribe en
 `$XDG_STATE_HOME/wallpaper-theme/colors.json` y se actualiza sola al cambiar
 de wallpaper.
 
 ## Código
 
 - Backend Wayland (smithay-client-toolkit + wgpu): la biblioteca
-  `~/Repositories/egui-wayland`, compartida con `launcher`, adaptada de
-  [wayapp](https://github.com/Ciantic/wayapp) 0.4.1, MIT (su licencia está en
-  esa biblioteca, `third_party/wayapp-LICENSE.txt`). Un arreglo ahí llega a
-  las dos apps al recompilar.
+  [egui-wayland](https://github.com/ThEeLxD192/egui-wayland), compartida con
+  la barra, `launcher` y `notifications`, adaptada de
+  [wayapp](https://github.com/Ciantic/wayapp) 0.4.1, MIT (su aviso está en el
+  `LICENSE` de esa biblioteca). Un arreglo ahí llega a todas al recompilar.
 - `src/store.rs`: notas, imágenes y papelera en disco.
 - `src/session.rs`: una nota abierta y su archivo: guardar sin pisar cambios
   hechos fuera, recargar, conflictos.

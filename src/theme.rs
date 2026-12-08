@@ -1,4 +1,4 @@
-//! Colors from the wallpaper: `set-wallpaper.sh` (Quickshell config) writes a
+//! Colors from the wallpaper: the bar's `set-wallpaper.sh` writes a
 //! matugen palette to `$XDG_STATE_HOME/wallpaper-theme/colors.json`. The app
 //! applies it to egui and re-applies it when the file changes.
 
