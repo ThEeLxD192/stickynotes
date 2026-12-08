@@ -54,6 +54,7 @@ const USAGE: &str = "Usage:
   stickynotes quit           closes the panel and the desktop notes
   stickynotes list --json    lists the notes (id, title, modified, whether
                              it is on the desktop) and exits
+  stickynotes --version      prints the version
 
 If stickynotes is already open, the command goes to that instance.";
 
@@ -635,6 +636,10 @@ fn main() {
         },
         ["-h" | "--help"] => {
             println!("{USAGE}");
+            return;
+        }
+        ["-V" | "--version"] => {
+            println!("stickynotes {}", env!("CARGO_PKG_VERSION"));
             return;
         }
         _ => {
