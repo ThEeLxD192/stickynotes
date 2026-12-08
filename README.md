@@ -1,13 +1,16 @@
 # stickynotes
 
-Notas con texto e imágenes para Hyprland, en Rust con egui, dibujado directo
-sobre Wayland (sin winit): un panel flotante con todas las notas, y notas
-sueltas pegadas en el escritorio con layer-shell.
+Notes with text and images for Hyprland, in Rust with egui, drawn straight on
+Wayland (no winit): a floating panel with all the notes, and single notes
+stuck on the desktop with layer-shell.
 
-## Uso
+The interface is in Spanish; below, its labels are quoted as they appear,
+with their meaning in parentheses.
 
-Usa [egui-wayland](https://github.com/ThEeLxD192/egui-wayland) por ruta:
-clónalo junto a esta carpeta.
+## Usage
+
+It uses [egui-wayland](https://github.com/ThEeLxD192/egui-wayland) by path:
+clone it next to this folder.
 
 ```sh
 cargo build --release
@@ -15,23 +18,23 @@ install -Dm755 target/release/stickynotes ~/.local/bin/stickynotes
 ```
 
 ```sh
-stickynotes                # abre el panel de notas
-stickynotes toggle         # lo abre, o lo cierra si ya está abierto
-stickynotes new            # crea una nota y la abre
-stickynotes open <id>      # abre la nota <id> (el nombre del archivo sin .md)
-stickynotes desktop        # muestra las notas del escritorio, sin el panel
-stickynotes quit           # cierra el panel y las notas del escritorio
-stickynotes list --json    # lista las notas: [{id, title, modified, desktop}]
+stickynotes                # opens the notes panel
+stickynotes toggle         # opens it, or closes it if it is open
+stickynotes new            # creates a note and opens it
+stickynotes open <id>      # opens note <id> (the file name without .md)
+stickynotes desktop        # shows the desktop notes, without the panel
+stickynotes quit           # closes the panel and the desktop notes
+stickynotes list --json    # lists the notes: [{id, title, modified, desktop}]
 ```
 
-Para que las notas del escritorio aparezcan al iniciar sesión:
+To have the desktop notes appear when you log in:
 
 ```ini
 # hyprland.conf
 exec-once = stickynotes desktop
 ```
 
-o, con la configuración en Lua y uwsm:
+or, with the Lua config and uwsm:
 
 ```lua
 -- hyprland.lua
@@ -40,201 +43,202 @@ hl.on("hyprland.start", function ()
 end)
 ```
 
-Sin esto, tras reiniciar las notas del escritorio no salen hasta que se abre
-el panel.
+Without this, after a restart the desktop notes don't show until the panel
+is opened.
 
-Hyprland anima cada cambio de posición de una capa layer-shell (con la
-curva de `layersIn`), así que al arrastrar el panel o una nota va detrás del
-cursor. Para que sigan al ratón sin retraso, quítales las animaciones (también
-se pierde el fundido al abrir y cerrar):
+Hyprland animates every position change of a layer-shell surface (with the
+`layersIn` curve), so a dragged panel or note trails behind the cursor. To
+have them follow the mouse without lag, turn their animations off (the fade
+when opening and closing goes too):
 
 ```lua
 -- hyprland.lua
 hl.layer_rule({
     name   = "stickynotes",
-    match  = { namespace = "stickynotes.*" }, -- el panel y las notas del escritorio
+    match  = { namespace = "stickynotes.*" }, -- the panel and the desktop notes
     no_anim = true,
 })
 ```
 
-Las notas se abren en un panel flotante sobre las ventanas del monitor
-enfocado. Se mueve arrastrando la barra de arriba y cambia de tamaño desde el
-borde derecho, el de abajo o la esquina; la posición y el tamaño se guardan en
-`$XDG_STATE_HOME/stickynotes/panel.json` (la primera vez abre centrado). Es
-una superficie layer-shell. Toma el teclado al abrirse y cuando le haces clic; las demás
-ventanas siguen usables (por ejemplo, para arrastrar imágenes desde Dolphin).
-`Esc` o "Cerrar" lo cierran (antes guarda).
+Notes open in a floating panel above the windows of the focused monitor. It
+moves by dragging its top bar and resizes from the right edge, the bottom
+edge or the corner; its position and size are saved in
+`$XDG_STATE_HOME/stickynotes/panel.json` (the first time it opens centered).
+It is a layer-shell surface. It takes the keyboard when it opens and when you
+click it; the other windows stay usable (for example, to drag images from
+Dolphin). `Esc` or "Cerrar" (Close) closes it (saving first).
 
-Solo hay una instancia: si ya está corriendo (con el panel o solo con notas en
-el escritorio), los comandos le llegan por `$XDG_RUNTIME_DIR/stickynotes.sock` (o
-`$STICKYNOTES_SOCKET`). Así lo usa la [barra](https://github.com/ThEeLxD192/bar)
-(su botón de notas). Junto al socket queda
-`stickynotes.lock`: con él, dos `stickynotes` lanzados en el mismo instante no
-quedan abiertos los dos; el segundo le pasa su comando al primero.
+There is a single instance: if one is running (with the panel, or with only
+desktop notes), commands reach it through `$XDG_RUNTIME_DIR/stickynotes.sock`
+(or `$STICKYNOTES_SOCKET`). That is how the
+[bar](https://github.com/ThEeLxD192/bar) uses it (its notes button). Next to
+the socket sits `stickynotes.lock`: with it, two `stickynotes` started at the
+same instant don't both stay open; the second hands its command to the first.
 
-Si cambia la resolución, la escala o las barras de un monitor, el panel y las
-notas del escritorio se acomodan a él, y al volver vuelven a donde estaban.
+If a monitor's resolution, scale or bars change, the panel and the desktop
+notes adjust to it, and go back to where they were when it returns.
 
-`stickynotes --snapshot archivo.png` dibuja el panel fuera de pantalla y lo
-guarda, para revisar cómo se ve sin abrirlo (`--snapshot-note <id>
-archivo.png`, una nota del escritorio).
+`stickynotes --snapshot file.png` draws the panel off screen and saves it,
+to check how it looks without opening it (`--snapshot-note <id> file.png`
+does a desktop note).
 
-## Lista de notas
+## Note list
 
-- El buscador (`Ctrl+F`) busca en el título y en el texto, sin importar
-  mayúsculas ni acentos ("cancion" encuentra "Canción"); si coincide el
-  texto, muestra la línea. `Esc` lo vacía.
-- El botón de flechas ordena por última edición, creación o título.
-- Clic derecho en una nota: fijarla arriba, ponerla en el escritorio, ver
-  sus versiones anteriores o moverla a la papelera.
-- "Papelera", abajo: las notas borradas, con su texto; se restauran (con sus
-  imágenes) o se eliminan para siempre, una o todas. Al borrar una nota, el
-  panel ofrece "Deshacer" unos segundos.
+- The search box (`Ctrl+F`) looks in the title and the text, ignoring case
+  and accents ("cancion" finds "Canción"); when the text matches, it shows
+  the line. `Esc` clears it.
+- The arrows button sorts by last edit, creation or title.
+- Right click on a note: pin it to the top, put it on the desktop, see its
+  older versions or move it to the trash.
+- "Papelera" (Trash), at the bottom: the deleted notes, with their text;
+  they can be restored (with their images) or deleted for good, one or all.
+  When a note is deleted, the panel offers "Deshacer" (Undo) for a few
+  seconds.
 
-## Formato
+## Format
 
-El texto se escribe en markdown y se ve con estilo al vuelo (títulos,
-**negritas**, *cursivas*, `código`, listas, tareas `- [ ]`, citas, enlaces,
-`==resaltado==`, color). Los símbolos (`**`, `#`, las etiquetas de
-color, la dirección de un enlace) están en el archivo pero nunca se ven, ni
-con el cursor dentro ni al seleccionar. Al editar se comportan como si no
-estuvieran: las flechas los saltan, `Backspace` y `Supr` borran la letra de al
-lado y no un símbolo, y si borras todo el texto de una negrita (o de otro
-formato) sus símbolos se van con él. La única excepción es la dirección de
-un enlace: se ve, atenuada, mientras el cursor está en ella (el botón de
-enlace lo deja ahí para escribirla). El `-` de una lista se ve como `•`. No hace falta
-escribirlos: la barra de arriba de la nota y los atajos los ponen y los
-quitan sobre la selección, o sobre la palabra del cursor si no hay selección.
+Text is written in markdown and styled as you type (headings, **bold**,
+*italics*, `code`, lists, tasks `- [ ]`, quotes, links, `==highlight==`,
+color). The symbols (`**`, `#`, the color tags, a link's address) are in the
+file but never shown, not even with the cursor inside or while selecting.
+When editing they behave as if they weren't there: the arrows skip them,
+`Backspace` and `Delete` remove the next letter and not a symbol, and if you
+delete all the text of a bold (or other format) its symbols go with it. The
+one exception is a link's address: it shows, dimmed, while the cursor is in
+it (the link button leaves the cursor there to type it). A list's `-` shows
+as `•`. There is no need to type them: the note's top bar and the shortcuts
+add and remove them around the selection, or around the word at the cursor
+when nothing is selected.
 
-| Atajo | |
+| Shortcut | |
 |---|---|
-| `Ctrl+B` / `Ctrl+I` | negrita / cursiva |
-| `Ctrl+Shift+X` | tachado |
-| `Ctrl+Shift+H` | resaltado (`==texto==`, como Obsidian) |
-| `Ctrl+E` | código |
-| `Ctrl+K` | enlace |
-| `Ctrl+1` `Ctrl+2` `Ctrl+3` / `Ctrl+0` | título / texto normal |
-| `Ctrl+Shift+L` / `Ctrl+Shift+O` | lista / lista numerada |
-| `Ctrl+Shift+T` | tarea; `Ctrl+Enter` la marca hecha o pendiente |
-| `Ctrl+Shift+Q` | cita |
-| `Ctrl+Z` / `Ctrl+Shift+Z` (o `Ctrl+Y`) | deshacer / rehacer |
+| `Ctrl+B` / `Ctrl+I` | bold / italics |
+| `Ctrl+Shift+X` | strikethrough |
+| `Ctrl+Shift+H` | highlight (`==text==`, as in Obsidian) |
+| `Ctrl+E` | code |
+| `Ctrl+K` | link |
+| `Ctrl+1` `Ctrl+2` `Ctrl+3` / `Ctrl+0` | heading / normal text |
+| `Ctrl+Shift+L` / `Ctrl+Shift+O` | list / numbered list |
+| `Ctrl+Shift+T` | task; `Ctrl+Enter` marks it done or pending |
+| `Ctrl+Shift+Q` | quote |
+| `Ctrl+Z` / `Ctrl+Shift+Z` (or `Ctrl+Y`) | undo / redo |
 
-El color del texto (botón "A") se guarda como el HTML que entiende Obsidian,
-`<span style="color:#f38ba8">texto</span>`; las etiquetas no se ven, como
-los demás símbolos.
+The text color ("A" button) is saved as the HTML Obsidian understands,
+`<span style="color:#f38ba8">text</span>`; the tags are hidden like the other
+symbols.
 
-Deshacer abarca toda la nota: texto, formato, imágenes pegadas, movidas,
-redimensionadas o quitadas. Lo escrito de corrido cuenta como un paso.
+Undo covers the whole note: text, format, and images pasted, moved, resized
+or removed. Text typed in one go counts as one step.
 
-Imágenes:
+Images:
 
-- `Ctrl+V` con una imagen copiada (captura, navegador) o con imágenes
-  copiadas en el gestor de archivos la pega donde está el cursor (si tarda
-  en llegar, donde estaba al pulsar `Ctrl+V`). `Ctrl+Shift+V` pega siempre
-  como texto (con archivos copiados, sus rutas).
-- Arrastrar imágenes desde el gestor de archivos las suelta donde apunta el
-  cursor del ratón.
-- Arrastrar una imagen la mueve a otro lugar de la nota.
-- La manija de la esquina inferior derecha cambia su tamaño. El ancho se
-  guarda como en Obsidian (`![|300](archivo.png)`); clic derecho → "Tamaño
-  original" lo quita.
-- Clic en una imagen la selecciona: `Supr`/`Backspace` la quita, `Ctrl+C` la
-  copia, las flechas o `Enter` vuelven al texto. Clic derecho: copiar, abrir
-  o quitar.
-- Las flechas, `Backspace` y `Supr` en el borde de un bloque de texto pasan a
-  la imagen de al lado.
+- `Ctrl+V` with a copied image (a screenshot, from a browser) or with images
+  copied in the file manager pastes it at the cursor (if it is slow to
+  arrive, where the cursor was when `Ctrl+V` was pressed). `Ctrl+Shift+V`
+  always pastes as text (with copied files, their paths).
+- Images dragged from the file manager drop where the mouse pointer is.
+- Dragging an image moves it elsewhere in the note.
+- The handle at the bottom right corner resizes it. The width is saved as in
+  Obsidian (`![|300](file.png)`); right click → "Tamaño original" (Original
+  size) removes it.
+- Clicking an image selects it: `Delete`/`Backspace` removes it, `Ctrl+C`
+  copies it, the arrows or `Enter` go back to the text. Right click: copy,
+  open or remove.
+- The arrows, `Backspace` and `Delete` at the edge of a text block move to
+  the image next to it.
 
-Atajos: `Ctrl+N` nueva nota, `Ctrl+S` guardar ya, `Esc` cerrar el panel (si
-hay una imagen seleccionada, primero la deselecciona) (de todos modos se guarda
-solo 0.8 s después de dejar de escribir).
+Shortcuts: `Ctrl+N` new note, `Ctrl+S` save now, `Esc` close the panel (if an
+image is selected, it first deselects it). Notes also save on their own
+0.8 s after you stop typing.
 
-## Notas en el escritorio
+## Desktop notes
 
-"En el escritorio" (en la barra del panel o con clic derecho en la lista)
-pega la nota en el escritorio: encima del wallpaper y debajo de las
-ventanas, en su monitor. Se escribe en ella directamente (con una barra de
-formato reducida mientras tiene el teclado), se mueve desde su cabecera y
-cambia de tamaño desde los bordes. Arriba a la derecha: su color, abrirla en
-el panel y quitarla del escritorio (la nota sigue en la lista, y si se
-vuelve a poner sale con el mismo color, tamaño y lugar).
+"En el escritorio" (On the desktop), in the panel's bar or on right click in
+the list, sticks the note on the desktop: above the wallpaper and below the
+windows, on its monitor. You type in it directly (with a reduced format bar
+while it has the keyboard), move it by its header and resize it from its
+edges. At the top right: its color, open it in the panel, and take it off
+the desktop (the note stays in the list, and if it is put back it returns
+with the same color, size and place).
 
-Dónde está cada una, en qué monitor y de qué color se guarda en
-`$XDG_STATE_HOME/stickynotes/desktop.json` (y lo mismo de las que se quitaron,
-para cuando vuelvan). Los archivos de estado se escriben enteros o nada: un
-apagón o un reinicio a mitad de una escritura no los deja vacíos. Si su monitor se desconecta, la
-nota pasa a otro y vuelve cuando se reconecta. Solo toma el teclado con el
-ratón encima o mientras escribes en ella, así que aparecer al iniciar sesión
-no le quita el foco a nada.
+Where each one is, on which monitor and in which color is saved in
+`$XDG_STATE_HOME/stickynotes/desktop.json` (and the same for those taken
+off, for when they come back). State files are written whole or not at all:
+a power cut or a restart in the middle of a write doesn't leave them empty.
+If a note's monitor is unplugged, the note moves to another and goes back
+when it is plugged in again. It only takes the keyboard with the mouse over
+it or while you type in it, so appearing at login doesn't steal focus from
+anything.
 
-El proceso sigue corriendo mientras haya notas en el escritorio, aunque se
-cierre el panel. El panel usa el namespace de layer-shell `stickynotes`; las
-notas del escritorio, `stickynotes-desktop`.
+The process keeps running while there are notes on the desktop, even with
+the panel closed. The panel uses the layer-shell namespace `stickynotes`;
+the desktop notes, `stickynotes-desktop`.
 
-## Cambios fuera de la app
+## Changes made outside the app
 
-Si una nota se edita en otro lado (Obsidian, git, Syncthing, o la misma nota
-abierta en el panel y en el escritorio), la app lo nota en un par de segundos
-y muestra el texto nuevo. Si también tenías cambios sin guardar, no
-sobrescribe nada: deja de guardar y pregunta si quedarte con tu versión o
-cargar la del disco (la recarga también se puede deshacer, y la app avisa al
-hacerlo). Mientras no eliges, no se puede abrir otra nota; si la app se
-cierra antes (al salir, al apagar), tu versión se guarda como una nota nueva,
-con una línea al final que lo explica.
+If a note is edited elsewhere (Obsidian, git, Syncthing, or the same note
+open in the panel and on the desktop), the app notices within a couple of
+seconds and shows the new text. If you also had unsaved changes, it
+overwrites nothing: it stops saving and asks whether to keep your version or
+load the one on disk (reloading can be undone too, and the app says so when
+it happens). Until you choose, no other note can be opened; if the app closes
+first (on quit, on shutdown), your version is saved as a new note, with a
+line at the end explaining why.
 
-## Dónde quedan las notas
+## Where the notes are kept
 
-`$XDG_DATA_HOME/stickynotes/notes/<id>.md` (normalmente
-`~/.local/share/stickynotes/notes/`). Son markdown normal: la carpeta se puede
-abrir como vault de Obsidian o sincronizar con Syncthing o git. Las imágenes
-se copian a `notes/attachments/<id>/` y la nota las enlaza con
-`![](attachments/<id>/archivo.png)`. Las notas borradas (con sus imágenes) van
-a `notes/.trash/`, con los enlaces ajustados para que también se vean ahí.
+`$XDG_DATA_HOME/stickynotes/notes/<id>.md` (usually
+`~/.local/share/stickynotes/notes/`). They are plain markdown: the folder can
+be opened as an Obsidian vault or synced with Syncthing or git. Images are
+copied to `notes/attachments/<id>/` and the note links them with
+`![](attachments/<id>/file.png)`. Deleted notes (with their images) go to
+`notes/.trash/`, with their links adjusted so they show there too.
 
-Versiones anteriores: antes de que una nota cambie, su texto en disco se
-guarda en `notes/.history/<id>/<fecha>.md`, como mucho una vez cada 10
-minutos y hasta 30 por nota (se borran las más viejas). Clic derecho en la
-nota → "Versiones anteriores…" abre esa carpeta. Al eliminar una nota para
-siempre se borran también sus versiones. Como `.trash`, Obsidian no la
-muestra.
+Older versions: before a note changes, its text on disk is saved to
+`notes/.history/<id>/<date>.md`, at most once every 10 minutes and up to 30
+per note (the oldest are deleted). Right click on the note → "Versiones
+anteriores…" (Older versions) opens that folder. Deleting a note for good
+also deletes its versions. Like `.trash`, Obsidian doesn't show it.
 
-Lo que es de este equipo y no de las notas queda en
-`$XDG_STATE_HOME/stickynotes/`: `panel.json` (lugar del panel), `list.json`
-(notas fijadas y orden) y `desktop.json` (notas en el escritorio).
+What belongs to this computer and not to the notes stays in
+`$XDG_STATE_HOME/stickynotes/`: `panel.json` (where the panel is),
+`list.json` (pinned notes and order) and `desktop.json` (notes on the
+desktop).
 
-## Colores
+## Colors
 
-Toma la paleta que `set-wallpaper.sh` (de la barra) escribe en
-`$XDG_STATE_HOME/wallpaper-theme/colors.json` y se actualiza sola al cambiar
-de wallpaper.
+It takes the palette that the bar's `set-wallpaper.sh` writes to
+`$XDG_STATE_HOME/wallpaper-theme/colors.json`, and updates on its own when
+the wallpaper changes.
 
-## Código
+## Code
 
-- Backend Wayland (smithay-client-toolkit + wgpu): la biblioteca
-  [egui-wayland](https://github.com/ThEeLxD192/egui-wayland), compartida con
-  la barra, `launcher` y `notifications`, adaptada de
-  [wayapp](https://github.com/Ciantic/wayapp) 0.4.1, MIT (su aviso está en el
-  `LICENSE` de esa biblioteca). Un arreglo ahí llega a todas al recompilar.
-- `src/store.rs`: notas, imágenes y papelera en disco.
-- `src/session.rs`: una nota abierta y su archivo: guardar sin pisar cambios
-  hechos fuera, recargar, conflictos.
-- `src/doc.rs`: la nota como bloques de texto e imagen, y su markdown.
-- `src/editor.rs`: el editor por bloques.
-- `src/history.rs`: deshacer y rehacer.
-- `src/format.rs`: la barra de formato y sus atajos.
-- `src/markdown.rs`: estilo markdown al vuelo.
-- `src/hidden.rs`: editar con los símbolos ocultos (flechas, borrar).
-- `src/icons.rs`: iconos dibujados (no dependen de las fuentes).
-- `src/images.rs`, `src/clipboard.rs`: carga de imágenes y portapapeles de
-  imágenes (`wl-paste`/`wl-copy`). El texto se copia y pega por el mismo
-  `wl_data_device` que recibe los archivos arrastrados: el compositor entrega
-  el arrastre a uno solo por cliente.
-- `src/ipc.rs`: instancia única y comandos desde otra invocación.
-- `src/theme.rs`: colores del wallpaper.
-- `src/fonts.rs`: fuentes del sistema.
-- `src/panel.rs`: posición y tamaño de una superficie layer-shell (el panel
-  o una nota del escritorio: se mueven y cambian de tamaño solas, siguiendo
-  el movimiento relativo del ratón).
-- `src/ui.rs`: el panel.
-- `src/desktop.rs`: las notas del escritorio.
-- `src/main.rs`: el bucle principal, dueño de todas las superficies.
-- `--snapshot`: el panel dibujado fuera de pantalla (`egui_wayland::snapshot`).
+- Wayland backend (smithay-client-toolkit + wgpu): the
+  [egui-wayland](https://github.com/ThEeLxD192/egui-wayland) library, shared
+  with the bar, `launcher` and `notifications`, adapted from
+  [wayapp](https://github.com/Ciantic/wayapp) 0.4.1, MIT (its notice is in
+  that library's `LICENSE`). A fix there reaches all of them on rebuild.
+- `src/store.rs`: notes, images and trash on disk.
+- `src/session.rs`: an open note and its file: saving without overwriting
+  changes made elsewhere, reloading, conflicts.
+- `src/doc.rs`: the note as text and image blocks, and its markdown.
+- `src/editor.rs`: the block editor.
+- `src/history.rs`: undo and redo.
+- `src/format.rs`: the format bar and its shortcuts.
+- `src/markdown.rs`: markdown styling as you type.
+- `src/hidden.rs`: editing with the symbols hidden (arrows, deleting).
+- `src/icons.rs`: drawn icons (not tied to the fonts).
+- `src/images.rs`, `src/clipboard.rs`: image loading and the image clipboard
+  (`wl-paste`/`wl-copy`). Text is copied and pasted through the same
+  `wl_data_device` that receives dragged files: the compositor hands a drag
+  to only one per client.
+- `src/ipc.rs`: single instance and commands from another invocation.
+- `src/theme.rs`: wallpaper colors.
+- `src/fonts.rs`: system fonts.
+- `src/panel.rs`: position and size of a layer-shell surface (the panel or a
+  desktop note: they move and resize themselves, following the mouse's
+  relative motion).
+- `src/ui.rs`: the panel.
+- `src/desktop.rs`: the desktop notes.
+- `src/main.rs`: the main loop, owner of every surface.
+- `--snapshot`: the panel drawn off screen (`egui_wayland::snapshot`).
