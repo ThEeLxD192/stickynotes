@@ -167,7 +167,7 @@ impl Store {
     /// [`Store::keep_version`]).
     pub fn save(&self, id: &str, text: &str) -> io::Result<()> {
         if let Err(e) = self.keep_version(id, text) {
-            log::warn!("no se pudo guardar una versión anterior de {id}: {e}");
+            log::warn!("could not keep an earlier version of {id}: {e}");
         }
         self.write(id, text)
     }

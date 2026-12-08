@@ -203,7 +203,7 @@ impl NotesApp {
         self.save_now();
         let (Some(store), Some(session)) = (&self.store, &mut self.session) else { return };
         match session.set_aside(store) {
-            Ok(Some(id)) => log::warn!("versión en conflicto guardada aparte en la nota {id}"),
+            Ok(Some(id)) => log::warn!("conflicting version saved apart as note {id}"),
             Ok(None) => {}
             Err(e) => log::error!("{e}"),
         }

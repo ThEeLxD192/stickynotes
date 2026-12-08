@@ -81,14 +81,14 @@ fn start() -> Option<Arc<Shared>> {
     let fd = match inotify::init(inotify::CreateFlags::CLOEXEC) {
         Ok(fd) => fd,
         Err(e) => {
-            log::warn!("inotify no disponible ({e}): se revisa el disco cada pocos segundos");
+            log::warn!("inotify not available ({e}): checking the disk every few seconds");
             return None;
         }
     };
     let notes_wd = match inotify::add_watch(&fd, &notes, NOTES_EVENTS) {
         Ok(wd) => wd,
         Err(e) => {
-            log::warn!("no se puede vigilar {} ({e}): se revisa cada pocos segundos", notes.display());
+            log::warn!("cannot watch {} ({e}): checking every few seconds", notes.display());
             return None;
         }
     };
@@ -108,7 +108,7 @@ fn start() -> Option<Arc<Shared>> {
         .name("stickynotes-watch".into())
         .spawn(move || {
             if let Err(e) = run(&fd, notes_wd, &notes, palette, &thread_shared) {
-                log::warn!("dejo de vigilar el disco ({e}): se revisa cada pocos segundos");
+                log::warn!("stopped watching the disk ({e}): checking every few seconds");
             }
             thread_shared.failed.store(true, Ordering::Release);
             thread_shared.wake_all();

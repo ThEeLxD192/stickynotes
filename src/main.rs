@@ -564,7 +564,7 @@ fn quit_on_signals(on_signal: impl Fn() + Send + 'static) {
             libc::sigaddset(&mut set, signal);
         }
         if libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut()) != 0 {
-            log::warn!("no se pueden capturar las señales: al cerrar sesión no se guarda lo último escrito");
+            log::warn!("cannot catch signals: the last edits are not saved at logout");
             return;
         }
         set
@@ -581,7 +581,7 @@ fn quit_on_signals(on_signal: impl Fn() + Send + 'static) {
             if received > 1 {
                 std::process::exit(128 + signal);
             }
-            log::info!("señal {signal}: guardando y saliendo");
+            log::info!("signal {signal}: saving and quitting");
             on_signal();
         }
     });
@@ -677,7 +677,7 @@ fn main() {
                 }
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
-            log::warn!("otra instancia tiene el socket pero no responde: sigo sin él");
+            log::warn!("another instance holds the socket but does not answer: going on without it");
             None
         }
         Err(e) => {
@@ -746,7 +746,7 @@ fn main() {
         && let Some(text) = shell.app.clipboard_text()
         && let Err(e) = clipboard::hand_over_text(text)
     {
-        log::warn!("no se pudo dejar el texto copiado a wl-copy: {e}");
+        log::warn!("could not hand the copied text to wl-copy: {e}");
     }
     // The Wayland reader thread is blocked in a read; leave without joining it.
     std::process::exit(if disconnected { 1 } else { 0 });
